@@ -49,7 +49,9 @@ describe('数据库初始化', () => {
     expect(await initializeDatabase(makeEnv(sqlite))).toBeTruthy()
     expect(tableColumns(sqlite, 'shares')).toContain('include_summary')
     expect(tableColumns(sqlite, 'note_summaries')).toContain('summary_evolved')
-    expect(tableColumns(sqlite, 'note_summary_settings')).toContain('summary_enabled')
+    expect(tableColumns(sqlite, 'note_ai_settings')).toContain('summary_enabled')
+    expect(tableColumns(sqlite, 'note_ai_settings')).toContain('ai_enabled')
+    expect(tableColumns(sqlite, 'note_ai_settings')).toContain('ai_search_enabled')
   })
 
   it('既有库第二次启动不会再跑迁移', async () => {

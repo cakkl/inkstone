@@ -70,8 +70,8 @@ beforeEach(async () => {
   sqlite.exec(`INSERT INTO note_summaries (note_id, user_id, summary_text, summary_origin, summary_language,
       source_hash, summary_status, generated_at, updated_at)
     VALUES ('${noteId}', '${userId}', '已保存摘要', 'ai', 'zh-CN', 'h', 'current', 3, 4)`)
-  sqlite.exec(`INSERT INTO note_summary_settings (note_id, user_id, auto_mode, auto_generate, summary_enabled, updated_at)
-    VALUES ('${noteId}', '${userId}', 'inherit', NULL, 0, 5)`)
+  sqlite.exec(`INSERT INTO note_ai_settings (note_id, user_id, auto_mode, auto_generate, summary_enabled, ai_enabled, ai_search_enabled, updated_at)
+    VALUES ('${noteId}', '${userId}', 'inherit', NULL, 0, 1, 1, 5)`)
 })
 
 describe('笔记写响应带摘要字段', () => {

@@ -11,6 +11,7 @@
 import { noteTextForAi, toPlainText } from '@shared/markdown-utils'
 import { truncateText } from '@shared/text-utils'
 import { getMeta, selectQueueUsersRoundRobin, setMeta } from '../db/metadata'
+import { isMcpEnabled } from './settings'
 import type { Env } from '../env'
 
 export const AI_EMBEDDING_MODEL = '@cf/baai/bge-m3'
@@ -136,8 +137,11 @@ export function noteIndexQueueStatement(
   kind: AiIndexKind,
   now = Date.now(),
 ): D1PreparedStatement {
+  // MCP 关闭不拦入队：先记下哪些笔记脏了，开关回来由 cron 逐个补算，不必全量重建。
   const guard = kind === 'embed'
-    ? ` WHERE EXISTS (SELECT 1 FROM app_meta WHERE key = ?5 AND value = '1')`
+    ? ` WHERE EXISTS (SELECT 1 FROM app_meta WHERE key = ?5 AND value = '1')
+        AND NOT EXISTS (SELECT 1 FROM note_ai_settings s
+          WHERE s.note_id = ?2 AND (s.ai_enabled = 0 OR s.ai_search_enabled = 0))`
     : ` WHERE ${aiDeleteNeededSql('?1', '?2')}`
   const statement = db.prepare(
     `INSERT OR REPLACE INTO ai_index_queue (user_id, note_id, kind, created_at)
@@ -174,6 +178,8 @@ export async function enqueueAllNotesForIndex(
     const { results } = await db.prepare(
       `SELECT id FROM notes
         WHERE user_id = ?1 AND deleted_at IS NULL AND id > ?2 AND id <= ?3
+          AND NOT EXISTS (SELECT 1 FROM note_ai_settings s
+            WHERE s.note_id = notes.id AND (s.ai_enabled = 0 OR s.ai_search_enabled = 0))
         ORDER BY id ASC LIMIT ?4`,
     ).bind(userId, cursor, lastId, ENQUEUE_CHUNK).all<{ id: string }>()
     if (!results.length) break
@@ -189,6 +195,14 @@ export async function enqueueAllNotesForIndex(
     cursor = results[results.length - 1]!.id
   }
   return enqueued
+}
+
+/** 关掉单篇 AI/语义搜索时立即清掉向量与待办，不必等下一轮 drain。 */
+export async function purgeNoteAiIndex(db: D1Database, userId: string, noteId: string): Promise<void> {
+  await db.batch([
+    db.prepare(`DELETE FROM ai_note_embeddings WHERE user_id = ?1 AND note_id = ?2`).bind(userId, noteId),
+    db.prepare(`DELETE FROM ai_index_queue WHERE user_id = ?1 AND note_id = ?2`).bind(userId, noteId),
+  ])
 }
 
 export async function clearAiIndex(db: D1Database, userId: string): Promise<number> {
@@ -226,6 +240,8 @@ export async function drainAiIndexQueue(env: Env, max: number): Promise<{ proces
       await env.DB.prepare(`DELETE FROM ai_index_queue WHERE user_id = ?1`).bind(user_id).run()
       continue
     }
+    // MCP 关着时没有人会语义检索：先攒着不计算（也不清空），开回来接着算。
+    if (!await isMcpEnabled(env.DB)) continue
     processed += await drainUserQueue(env, user_id, Math.min(budget - processed, DRAIN_PER_USER))
   }
   return { processed }
@@ -272,7 +288,9 @@ async function processQueueItem(env: Env, userId: string, item: QueueRow): Promi
   }
   const note = await db.prepare(
     `SELECT title, content FROM notes
-      WHERE id = ?1 AND user_id = ?2 AND deleted_at IS NULL`,
+      WHERE id = ?1 AND user_id = ?2 AND deleted_at IS NULL
+        AND NOT EXISTS (SELECT 1 FROM note_ai_settings s
+          WHERE s.note_id = notes.id AND (s.ai_enabled = 0 OR s.ai_search_enabled = 0))`,
   ).bind(item.note_id, userId).first<{ title: string; content: string }>()
   if (!note) {
     await db.batch([
@@ -448,7 +466,10 @@ export function semanticSnippet(excerpt: string, radius = 90): string {
 
 function semanticWhere(userId: string, filters: SemanticFilters): { binds: unknown[]; where: string } {
   const binds: unknown[] = [userId]
-  let where = `e.user_id = ?1 AND n.deleted_at IS NULL`
+  // 单篇关闭 AI 或语义搜索后，即使向量还在也不参与检索。
+  let where = `e.user_id = ?1 AND n.deleted_at IS NULL
+    AND NOT EXISTS (SELECT 1 FROM note_ai_settings s
+      WHERE s.note_id = n.id AND (s.ai_enabled = 0 OR s.ai_search_enabled = 0))`
   if (filters.starred === true) where += ' AND n.is_starred = 1'
   if (filters.archived === true) where += ' AND n.is_archived = 1'
   else if (filters.archived === false) where += ' AND n.is_archived = 0'

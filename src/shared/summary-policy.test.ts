@@ -45,6 +45,32 @@ describe('computeSummaryPolicy', () => {
     expect(policy.autoEligible).toBe(false)
   })
 
+  it('单篇 AI 总开关关闭时，摘要与自动生成一起停', () => {
+    const policy = computeSummaryPolicy({
+      instance: INSTANCE_ON,
+      user: USER_ON,
+      note: { ...DEFAULT_NOTE_SUMMARY_SETTINGS, aiEnabled: false, summaryEnabled: true },
+      hasSummary: true,
+    })
+    expect(policy.canGenerate).toBe(false)
+    expect(policy.autoEligible).toBe(false)
+    expect(policy.aiEnabled).toBe(false)
+    // 语义搜索开关本身没动，只是被总闸压住。
+    expect(policy.aiSearchEnabled).toBe(true)
+  })
+
+  it('两个新开关缺省时按允许处理，老数据不会突然停用', () => {
+    const policy = computeSummaryPolicy({
+      instance: INSTANCE_ON,
+      user: USER_ON,
+      note: { summaryEnabled: null, aiMode: 'inherit', autoGenerate: null },
+      hasSummary: false,
+    })
+    expect(policy.aiEnabled).toBe(true)
+    expect(policy.aiSearchEnabled).toBe(true)
+    expect(policy.autoEligible).toBe(true)
+  })
+
   it('单篇禁用 AI 只影响生成，不影响显示', () => {
     const policy = computeSummaryPolicy({
       instance: INSTANCE_ON,
@@ -118,6 +144,12 @@ describe('normalizeNoteSummarySettings', () => {
   it('保留合法值', () => {
     expect(
       normalizeNoteSummarySettings({ summaryEnabled: false, aiMode: 'disabled', autoGenerate: true }),
-    ).toEqual({ summaryEnabled: false, aiMode: 'disabled', autoGenerate: true })
+    ).toEqual({
+      summaryEnabled: false,
+      aiMode: 'disabled',
+      autoGenerate: true,
+      aiEnabled: true,
+      aiSearchEnabled: true,
+    })
   })
 })

@@ -508,12 +508,14 @@ export function McpSettings() {
             </p>
           )}
           <div className="mt-3 flex flex-wrap items-center gap-2">
-            <Button size="sm" variant="secondary" icon={<RefreshCw size={12} />} loading={busy === 'aiReindex'}
-              disabled={displayOnly || !aiSearch.enabled || Boolean(busy)} onClick={() => void reindexAi()}>
-              {t('settings.mcp_ai_search_reindex')}
-            </Button>
+            {aiSearch.enabled && (
+              <Button size="sm" variant="secondary" icon={<RefreshCw size={12} />} loading={busy === 'aiReindex'}
+                disabled={displayOnly || !aiSearch.enabled || !aiSearch.available || !info.enabled || Boolean(busy)} onClick={() => void reindexAi()}>
+                {t('settings.mcp_ai_search_reindex')}
+              </Button>
+            )}
             <Button size="sm" variant="ghost" icon={<Trash2 size={12} />} loading={busy === 'aiClear'}
-              disabled={displayOnly || Boolean(busy)} onClick={() => void clearAi()}>
+              disabled={displayOnly || !info.enabled || Boolean(busy)} onClick={() => void clearAi()}>
               {t('settings.mcp_ai_search_clear')}
             </Button>
           </div>

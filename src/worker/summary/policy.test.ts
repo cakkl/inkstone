@@ -5,7 +5,13 @@ import type { Env } from '../env'
 /** 用最小 stub 覆盖策略矩阵：实例、用户、单篇三项、是否有内容。改规则先看这张表。 */
 function fakeDb(options: {
   instance?: { enabled: boolean; allowAutoGenerate: boolean }
-  flags?: { summary_enabled: number | null; auto_mode: string; auto_generate: number | null } | null
+  flags?: {
+    summary_enabled: number | null
+    auto_mode: string
+    auto_generate: number | null
+    ai_enabled?: number
+    ai_search_enabled?: number
+  } | null
 } = {}) {
   return {
     prepare(sql: string) {
@@ -17,7 +23,7 @@ function fakeDb(options: {
               if (sql.includes('app_meta')) {
                 return { value: JSON.stringify(options.instance ?? { enabled: true, allowAutoGenerate: true }) }
               }
-              if (sql.includes('note_summary_settings')) return options.flags ?? null
+              if (sql.includes('note_ai_settings')) return options.flags ?? null
               return null
             },
             all: async () => ({ results: [] }),
@@ -38,13 +44,14 @@ const base = {
 }
 
 describe('summary policy matrix', () => {
-  it('hides the panel for an empty note when auto generation is off', async () => {
+  it('keeps the panel for an empty note even when auto generation is off', async () => {
     const policy = await resolveSummaryPolicy({
       ...base,
       db: fakeDb(),
       hasSummary: false,
     })
-    expect(policy.visible).toBe(false)
+    // 关「自动生成」只影响自动队列，手动生成与手写摘要仍需要入口。
+    expect(policy.visible).toBe(true)
     expect(policy.canGenerate).toBe(true)
     expect(policy.autoEligible).toBe(false)
   })
@@ -101,7 +108,8 @@ describe('summary policy matrix', () => {
       hasSummary: false,
     })
     expect(policy.canGenerate).toBe(false)
-    expect(policy.visible).toBe(false)
+    // 实例关了 AI 只挡生成，面板仍要能看手写摘要与历史。
+    expect(policy.visible).toBe(true)
   })
 
   it('lets a note opt into auto without the user default', async () => {

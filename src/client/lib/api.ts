@@ -76,11 +76,19 @@ interface RequestOptions {
   body?: unknown
   signal?: AbortSignal
   formData?: FormData
+  /** 毫秒；`0` 表示不限，默认 30s。断网时靠它快速失败，不会卡在浏览器自己的 TCP 超时上。 */
   timeoutMs?: number
 }
 
+const DEFAULT_TIMEOUT_MS = 30_000
+
 async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
-  const { method = 'GET', body, signal, formData, timeoutMs } = options
+  const { method = 'GET', body, signal, formData, timeoutMs = DEFAULT_TIMEOUT_MS } = options
+
+  // 已经知道离线时没必要再等 fetch 挂到超时。
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new ApiError(0, 'offline', t("api.no_network_connection"))
+  }
 
   const headers: Record<string, string> = {
     [CLIENT_HEADER]: '1',
@@ -95,7 +103,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
     payload = JSON.stringify(body)
   }
 
-  const timeoutController = timeoutMs && timeoutMs > 0 ? new AbortController() : null
+  const timeoutController = timeoutMs > 0 ? new AbortController() : null
   let timedOut = false
   let timeoutHandle = 0
   let detachCallerSignal: (() => void) | undefined
@@ -179,6 +187,9 @@ function isJsonResponse(response: Response): boolean {
 
 async function fetchDownload(path: string, fallbackName: string): Promise<{ response: Response; filename: string }> {
   let response: Response
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new ApiError(0, 'offline', t("api.no_network_connection"))
+  }
   try {
     response = await fetch(path, {
       headers: {
@@ -380,9 +391,19 @@ export const api = {
       request<AiNoteSummaryResponse>(`/api/notes/${id}/summary/versions/${versionId}/restore`, { method: 'POST' }),
     setSummarySettings: (
       id: string,
-      patch: { summaryEnabled?: boolean | null; aiMode?: AiSummaryNoteMode; autoGenerate?: boolean | null },
+      patch: {
+        summaryEnabled?: boolean | null
+        aiMode?: AiSummaryNoteMode
+        autoGenerate?: boolean | null
+        aiEnabled?: boolean
+        aiSearchEnabled?: boolean
+      },
     ) =>
-      request<AiNoteSummaryResponse>(`/api/notes/${id}/summary/settings`, { method: 'PUT', body: patch }),
+      request<AiNoteSummaryResponse>(`/api/notes/${id}/summary/settings`, {
+        method: 'PUT',
+        body: patch,
+        timeoutMs: 15_000,
+      }),
   },
 
   folders: {
@@ -412,7 +433,7 @@ export const api = {
 
   search: (q: string, limit = 50, signal?: AbortSignal) =>
     request<SearchResponse>(`/api/search?q=${encodeURIComponent(q)}&limit=${limit}`, { signal }),
-  reindex: () => request<{ ok: true; indexed: number }>('/api/search/reindex', { method: 'POST' }),
+  reindex: () => request<{ ok: true; indexed: number }>('/api/search/reindex', { method: 'POST', timeoutMs: 0 }),
 
   sync: (since: number, options: { after?: string; snapshot?: number } = {}) =>
     request<SyncResponse>(
@@ -429,10 +450,11 @@ export const api = {
       const form = new FormData()
       form.append('file', file)
       if (noteId) form.append('noteId', noteId)
-      return request<Attachment>('/api/files', { method: 'POST', formData: form })
+      // 大文件在慢网下可能远超 30s，上传不设超时。
+      return request<Attachment>('/api/files', { method: 'POST', formData: form, timeoutMs: 0 })
     },
     remove: (id: string) => request<{ ok: true }>(`/api/files/${id}`, { method: 'DELETE' }),
-    prune: () => request<{ removed: number; freedBytes: number }>('/api/files/prune', { method: 'POST' }),
+    prune: () => request<{ removed: number; freedBytes: number }>('/api/files/prune', { method: 'POST', timeoutMs: 0 }),
   },
 
   backup: {
@@ -442,10 +464,11 @@ export const api = {
       request<BackupTarget>(`/api/backup/targets/${id}`, { method: 'PATCH', body }),
     remove: (id: string) => request<{ ok: true }>(`/api/backup/targets/${id}`, { method: 'DELETE' }),
     test: (id: string, body: Partial<BackupTargetInput> = {}) =>
-      request<TestConnectionResult>(`/api/backup/targets/${id}/test`, { method: 'POST', body }),
+      request<TestConnectionResult>(`/api/backup/targets/${id}/test`, { method: 'POST', body, timeoutMs: 0 }),
     testDraft: (body: BackupTargetInput) =>
-      request<TestConnectionResult>('/api/backup/test', { method: 'POST', body }),
-    run: (targetIds?: string[]) => request<BackupRun>('/api/backup/run', { method: 'POST', body: { targetIds } }),
+      request<TestConnectionResult>('/api/backup/test', { method: 'POST', body, timeoutMs: 0 }),
+    run: (targetIds?: string[]) =>
+      request<BackupRun>('/api/backup/run', { method: 'POST', body: { targetIds }, timeoutMs: 0 }),
     runs: () => request<{ runs: BackupRun[] }>('/api/backup/runs'),
   },
 
@@ -489,7 +512,7 @@ export const api = {
       reindex: () =>
         request<McpAiSearchStatus & { ok: true; enqueued: number }>('/api/mcp/ai-search/reindex', { method: 'POST' }),
       clear: () =>
-        request<{ ok: true; removed: number }>('/api/mcp/ai-search/clear', { method: 'POST' }),
+        request<{ ok: true; removed: number }>('/api/mcp/ai-search/clear', { method: 'POST', timeoutMs: 0 }),
     },
   },
 
@@ -529,7 +552,7 @@ export const api = {
         form.append('backupManifest', JSON.stringify(backup.manifest))
         form.append('backupPaths', JSON.stringify(backup.paths))
       }
-      return request<ImportResult>('/api/import', { method: 'POST', formData: form })
+      return request<ImportResult>('/api/import', { method: 'POST', formData: form, timeoutMs: 0 })
     },
   },
 }

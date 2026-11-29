@@ -2094,7 +2094,9 @@ function noteSummaryTextEqual(a: NoteSummary['summary'], b: NoteSummary['summary
 function noteSummarySettingsEqual(a: NoteSummary['summarySettings'], b: NoteSummary['summarySettings']): boolean {
     if (a === b) return true;
     if (!a || !b) return false;
-    return a.summaryEnabled === b.summaryEnabled && a.aiMode === b.aiMode && a.autoGenerate === b.autoGenerate;
+    return a.summaryEnabled === b.summaryEnabled && a.aiMode === b.aiMode && a.autoGenerate === b.autoGenerate
+        && (a.aiEnabled ?? true) === (b.aiEnabled ?? true)
+        && (a.aiSearchEnabled ?? true) === (b.aiSearchEnabled ?? true);
 }
 function scheduleShellSave(get: () => NotesState): void {
     const state = get();

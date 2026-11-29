@@ -22,6 +22,8 @@ interface SettingRow {
   summary_enabled: number | null
   auto_mode: string
   auto_generate: number | null
+  ai_enabled: number
+  ai_search_enabled: number
 }
 
 /**
@@ -72,6 +74,8 @@ export async function loadNoteSummaryBundles(
       aiMode:
         row.auto_mode === 'enabled' || row.auto_mode === 'disabled' ? row.auto_mode : 'inherit',
       autoGenerate: flag(row.auto_generate),
+      aiEnabled: row.ai_enabled !== 0,
+      aiSearchEnabled: row.ai_search_enabled !== 0,
     }
   }
 
@@ -95,8 +99,8 @@ async function fetchSettings(db: D1Database, userId: string, noteIds: string[]):
   const marks = noteIds.map((_, index) => `?${index + 2}`).join(', ')
   const { results } = await db
     .prepare(
-      `SELECT note_id, summary_enabled, auto_mode, auto_generate
-         FROM note_summary_settings
+      `SELECT note_id, summary_enabled, auto_mode, auto_generate, ai_enabled, ai_search_enabled
+         FROM note_ai_settings
         WHERE user_id = ?1 AND note_id IN (${marks})`,
     )
     .bind(userId, ...noteIds)

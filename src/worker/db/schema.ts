@@ -672,6 +672,17 @@ const SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
       // 手写摘要天然是用户口径。
       `UPDATE note_summaries SET summary_evolved = 1 WHERE summary_origin = 'user'`,
     ],
+  },
+  {
+    // 单篇设置现在也管 AI 总开关与语义索引，表名随之改掉；旧库靠 RENAME 迁移。
+    // skipIfColumnExists 让重复启动跳过整批：已改名的库列已存在。
+    version: 22,
+    statements: [
+      `ALTER TABLE note_summary_settings RENAME TO note_ai_settings`,
+      `ALTER TABLE note_ai_settings ADD COLUMN ai_enabled INTEGER NOT NULL DEFAULT 1`,
+      `ALTER TABLE note_ai_settings ADD COLUMN ai_search_enabled INTEGER NOT NULL DEFAULT 1`,
+    ],
+    skipIfColumnExists: { table: 'note_ai_settings', column: 'ai_enabled' },
   },]
 
 const FTS_STATEMENT = `CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
@@ -726,7 +737,7 @@ const REQUIRED_COLUMNS: Readonly<Record<string, readonly string[]>> = {
   note_summary_drafts: ['note_id', 'user_id', 'draft_text', 'operation', 'source_hash', 'base_updated_at', 'model', 'prompt_version', 'created_at'],
   note_summary_versions: ['id', 'note_id', 'user_id', 'summary_text', 'summary_origin', 'summary_language', 'source_hash', 'operation', 'created_at'],
   note_summary_queue: ['note_id', 'user_id', 'source_hash', 'status', 'available_at', 'attempts', 'lease_until', 'last_error', 'created_at', 'updated_at'],
-  note_summary_settings: ['note_id', 'user_id', 'auto_mode', 'updated_at', 'summary_enabled', 'auto_generate'],
+  note_ai_settings: ['note_id', 'user_id', 'auto_mode', 'updated_at', 'summary_enabled', 'auto_generate', 'ai_enabled', 'ai_search_enabled'],
 } as const
 
 const REQUIRED_TABLES = [
@@ -764,7 +775,7 @@ const REQUIRED_TABLES = [
   'note_summary_drafts',
   'note_summary_versions',
   'note_summary_queue',
-  'note_summary_settings',
+  'note_ai_settings',
 ] as const
 
 const REQUIRED_INDEXES = [
@@ -943,7 +954,9 @@ async function applyMigrations(db: D1Database): Promise<void> {
   }
 }
 
-const ALREADY_APPLIED_PATTERN = /duplicate column name|already exists/i
+// 迁移在旧库上重跑时，表/列往往已经就位；只要错误是这个形状就当作已应用。
+// `no such table` 用于「表已被改名的旧迁移」这种残留语句。
+const ALREADY_APPLIED_PATTERN = /duplicate column name|already exists|no such table/i
 
 function isAlreadyAppliedError(error: unknown): boolean {
   const message = error instanceof Error

@@ -101,9 +101,10 @@ export async function requeueSummariesForNewPromptVersion(db: D1Database, now = 
        FROM note_summaries m
        JOIN notes n ON n.id = m.note_id AND n.deleted_at IS NULL
        JOIN users u ON u.id = m.user_id
-       LEFT JOIN note_summary_settings s ON s.note_id = m.note_id AND s.user_id = m.user_id
+       LEFT JOIN note_ai_settings s ON s.note_id = m.note_id AND s.user_id = m.user_id
       WHERE m.summary_origin = 'ai'
         AND (m.prompt_version IS NULL OR m.prompt_version != ?1)
+        AND (s.ai_enabled IS NULL OR s.ai_enabled != 0)
         AND (s.summary_enabled IS NULL OR s.summary_enabled = 1)
         AND (s.auto_mode IS NULL OR s.auto_mode != 'disabled')
         AND (s.auto_generate IS NULL OR s.auto_generate = 1)
@@ -138,7 +139,7 @@ export async function backfillMissingSummaries(
   const { results } = await db.prepare(
     `SELECT n.id, n.title, n.content, n.updated_at
        FROM notes n
-       LEFT JOIN note_summary_settings s ON s.note_id = n.id AND s.user_id = n.user_id
+       LEFT JOIN note_ai_settings s ON s.note_id = n.id AND s.user_id = n.user_id
        LEFT JOIN note_summaries m ON m.note_id = n.id AND m.user_id = n.user_id
       WHERE n.user_id = ?1
         AND n.deleted_at IS NULL
