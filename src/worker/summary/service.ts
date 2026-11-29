@@ -58,9 +58,9 @@ export function resolveMode(
   return 'refine'
 }
 
-/** 正文指纹：判断摘要在生成后是否已过期。 */
+/** 正文指纹：判断摘要在生成后是否已过期。带上 prompt 版本，升版后旧摘要自动重算。 */
 export function summarySourceHash(title: string, content: string): Promise<string> {
-  return sha256Hex(`${title}\u0000${content}`)
+  return sha256Hex(`${PROMPT_VERSION}\u0000${title}\u0000${content}`)
 }
 
 export async function loadSummary(db: D1Database, userId: string, noteId: string): Promise<SummaryRow | null> {

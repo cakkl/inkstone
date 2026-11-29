@@ -1,6 +1,6 @@
 import type { SummaryLength } from './provider'
 
-export const PROMPT_VERSION = 'summary-v4'
+export const PROMPT_VERSION = 'summary-v5'
 
 /** 三档长度：字数上限与对应的 max_tokens（实测 320 会把中等笔记切在半句）。 */
 export const LENGTH_PRESETS: Readonly<Record<SummaryLength, { maxCharacters: number; maxTokens: number }>> = {

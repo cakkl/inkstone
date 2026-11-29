@@ -701,6 +701,32 @@ function yamlScalar(value: string): string {
   return unsafe ? JSON.stringify(value) : value
 }
 
+/**
+ * 送 AI（摘要、向量）的文本：去掉 YAML 属性块，只把 tags / aliases 提成一行标签留在最前。
+ * 属性块对模型是噪音，还会占掉输入长度上限；无属性或属性块超限时原样返回。
+ */
+export function noteTextForAi(content: string): string {
+  const parsed = parseFrontMatter(content)
+  if (parsed.lineOffset === 0) return content
+  const header: string[] = []
+  const tags = frontMatterList(parsed.data.tags)
+  if (tags.length) header.push(`Tags: ${tags.join(', ')}`)
+  const aliases = frontMatterList(parsed.data.aliases)
+  if (aliases.length) header.push(`Aliases: ${aliases.join(', ')}`)
+  const body = parsed.body.trim()
+  const text = header.length ? (body ? `${header.join('\n')}\n\n${body}` : header.join('\n')) : body
+  // 剥完什么都不剩时退回原文：宁可带噪也别送空字符串。
+  return text || content
+}
+
+/** 属性值里的字符串列表；字符串按逗号拆开，其他类型忽略。 */
+function frontMatterList(value: unknown): string[] {
+  const items = Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === 'string')
+    : typeof value === 'string' ? value.split(',') : []
+  return [...new Set(items.map((item) => item.trim()).filter(Boolean))]
+}
+
 export function deriveTitle(content: string, fallback = "Untitled note"): string {
   const { body, meta } = splitFrontMatter(content)
   if (meta.title) return trimTitle(meta.title)

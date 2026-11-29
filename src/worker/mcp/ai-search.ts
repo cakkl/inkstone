@@ -8,7 +8,7 @@
  * feature degrades to plain lexical search instead of failing (the old
  * behavior that surfaced as HTTP 503s).
  */
-import { toPlainText } from '@shared/markdown-utils'
+import { noteTextForAi, toPlainText } from '@shared/markdown-utils'
 import { truncateText } from '@shared/text-utils'
 import { getMeta, selectQueueUsersRoundRobin, setMeta } from '../db/metadata'
 import type { Env } from '../env'
@@ -287,7 +287,7 @@ async function processQueueItem(env: Env, userId: string, item: QueueRow): Promi
     ])
     return
   }
-  const text = `${note.title}\n${note.content}`.slice(0, EMBED_TEXT_MAX_CHARS)
+  const text = `${note.title}\n${noteTextForAi(note.content)}`.slice(0, EMBED_TEXT_MAX_CHARS)
   const vector = await embedText(ai, text)
   await db.batch([
     db.prepare(

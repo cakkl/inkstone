@@ -6,6 +6,7 @@ import {
   extractTagsResult,
   extractWikiLinks,
   extractWikiLinksResult,
+  noteTextForAi,
   setFrontMatterTitle,
 } from './markdown-utils'
 
@@ -168,5 +169,37 @@ describe('setFrontMatterTitle', () => {
   it('保留 CRLF 行尾', () => {
     const source = '---\r\ntitle: 旧\r\n---\r\n'
     expect(setFrontMatterTitle(source, '新')).toBe('---\r\ntitle: 新\r\n---\r\n')
+  })
+})
+
+describe('noteTextForAi', () => {
+  it('剥掉属性块，只留正文', () => {
+    expect(noteTextForAi('---\ntitle: 属性标题\ncssclass: wide\n---\n\n正文段落')).toBe('正文段落')
+  })
+
+  it('把 tags 与 aliases 提成一行放在正文前', () => {
+    const source = '---\ntags: [环境, 演示]\naliases: 别名甲, 别名乙\n---\n\n正文'
+    expect(noteTextForAi(source)).toBe('Tags: 环境, 演示\nAliases: 别名甲, 别名乙\n\n正文')
+  })
+
+  it('tags 写成逗号字符串也能识别，并去重', () => {
+    expect(noteTextForAi('---\ntags: 环境, 环境 , 归档\n---\n正文')).toBe('Tags: 环境, 归档\n\n正文')
+  })
+
+  it('没有 frontmatter 时原样返回', () => {
+    expect(noteTextForAi('纯正文\n第二行')).toBe('纯正文\n第二行')
+  })
+
+  it('只有属性没有正文时只留标签行', () => {
+    expect(noteTextForAi('---\ntags: [环境]\n---\n')).toBe('Tags: 环境')
+  })
+
+  it('剥完为空时退回原文，不送空字符串', () => {
+    const source = '---\ntitle: 只有属性\n---\n'
+    expect(noteTextForAi(source)).toBe(source)
+  })
+
+  it('属性块非法时也不把 YAML 原文漏给 AI', () => {
+    expect(noteTextForAi('---\ntags: [未闭合\n---\n\n正文')).toBe('正文')
   })
 })

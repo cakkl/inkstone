@@ -5,7 +5,7 @@ import { initializeDatabase } from './db/schema'
 import { drainAllFtsQueues } from './db/fts'
 import { runScheduledTasks } from './lib/scheduled-tasks'
 import { AI_INDEX_DRAIN_BUDGET, drainAiIndexQueue } from './mcp/ai-search'
-import { drainSummaryQueue } from './summary/queue'
+import { drainSummaryQueue, requeueSummariesForNewPromptVersion } from './summary/queue'
 import { drainPendingPurges } from './summary/drain-purge'
 import { createOAuthProvider, purgeExpiredOAuthData } from './mcp/oauth'
 import { purgeRevokedMcpApiKeys } from './mcp/api-keys'
@@ -69,6 +69,8 @@ export default {
       await runScheduledTasks('batch', [
         ['backup', () => runScheduledBackups(env)],
         ['ai-index', () => drainAiIndexQueue(env, AI_INDEX_DRAIN_BUDGET)],
+        // prompt 升版后旧摘要按新口径重算；重算完就不再命中。
+        ['summary-prompt-upgrade', () => requeueSummariesForNewPromptVersion(env.DB)],
         // 每小时最多 25 篇；额度耗尽会在内部 break，不会烧超。
         ['summary-queue', () => drainSummaryQueue(env, 25)],
       ], 2)

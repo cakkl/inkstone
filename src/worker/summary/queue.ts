@@ -3,7 +3,7 @@ import type { Env } from '../env'
 import { resolveSummaryPolicy } from './policy'
 import { isSummaryDue, nextAvailableAt } from './quiet-window'
 import { generateSummary, summarySourceHash } from './service'
-import { createWorkersAiProvider } from './workers-ai'
+import { createWorkersAiProvider, PROMPT_VERSION } from './workers-ai'
 
 /** 失败重试上限：超过就不再自动重试，等下次编辑重新入队。 */
 export const SUMMARY_MAX_ATTEMPTS = 3
@@ -89,6 +89,44 @@ export async function clearUserQueue(db: D1Database, userId: string): Promise<nu
     .bind(userId)
     .run()
   return result.meta.changes ?? 0
+}
+
+/**
+ * prompt 升版后把旧版本的 AI 摘要重新排队；用户自写的、以及关了自动生成的笔记不动。
+ * 每次定时任务跑一遍，重算完写入新版本后自然不再命中。
+ */
+export async function requeueSummariesForNewPromptVersion(db: D1Database, now = Date.now()): Promise<number> {
+  const { results } = await db.prepare(
+    `SELECT m.note_id, m.user_id, n.title, n.content, u.settings AS settings
+       FROM note_summaries m
+       JOIN notes n ON n.id = m.note_id AND n.deleted_at IS NULL
+       JOIN users u ON u.id = m.user_id
+       LEFT JOIN note_summary_settings s ON s.note_id = m.note_id AND s.user_id = m.user_id
+      WHERE m.summary_origin = 'ai'
+        AND (m.prompt_version IS NULL OR m.prompt_version != ?1)
+        AND (s.summary_enabled IS NULL OR s.summary_enabled = 1)
+        AND (s.auto_mode IS NULL OR s.auto_mode != 'disabled')
+        AND (s.auto_generate IS NULL OR s.auto_generate = 1)
+      ORDER BY m.updated_at ASC
+      LIMIT 200`,
+  ).bind(PROMPT_VERSION).all<{
+    note_id: string
+    user_id: string
+    title: string
+    content: string
+    settings: string | null
+  }>()
+  for (const row of results) {
+    await enqueueSummary(db, {
+      userId: row.user_id,
+      noteId: row.note_id,
+      sourceHash: await summarySourceHash(row.title, row.content),
+      settingsRaw: row.settings ?? '{}',
+      hasSummary: true,
+      now,
+    })
+  }
+  return results.length
 }
 
 /** 只给「还没有摘要」的笔记补投任务，已有摘要（含过期）不动。 */
