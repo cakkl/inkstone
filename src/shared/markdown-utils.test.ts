@@ -6,6 +6,7 @@ import {
   extractTagsResult,
   extractWikiLinks,
   extractWikiLinksResult,
+  setFrontMatterTitle,
 } from './markdown-utils'
 
 describe('extractTags', () => {
@@ -139,5 +140,33 @@ describe('countSummaryCharacters', () => {
   it('reaches the 100 character threshold exactly', () => {
     expect(countSummaryCharacters('字'.repeat(99))).toBe(99)
     expect(countSummaryCharacters('字'.repeat(100))).toBe(100)
+  })
+})
+
+describe('setFrontMatterTitle', () => {
+  it('只替换 title 值，其余属性原样保留', () => {
+    const source = '---\ntitle: 旧标题\ntags: [环境]\n---\n\n正文'
+    expect(setFrontMatterTitle(source, '新标题')).toBe('---\ntitle: 新标题\ntags: [环境]\n---\n\n正文')
+  })
+
+  it('值含冒号时加双引号', () => {
+    const source = '---\ntitle: 旧\n---\n'
+    expect(setFrontMatterTitle(source, 'MSYS2: 环境配置')).toBe('---\ntitle: "MSYS2: 环境配置"\n---\n')
+  })
+
+  it('没有 frontmatter、没有 title 字段或标题未变时原样返回', () => {
+    expect(setFrontMatterTitle('正文', '新标题')).toBe('正文')
+    expect(setFrontMatterTitle('---\ntags: [a]\n---\n正文', '新标题')).toBe('---\ntags: [a]\n---\n正文')
+    expect(setFrontMatterTitle('---\ntitle: 同名\n---\n', '同名')).toBe('---\ntitle: 同名\n---\n')
+  })
+
+  it('块标量值不改写', () => {
+    const source = '---\ntitle: >\n  多行\n  标题\n---\n'
+    expect(setFrontMatterTitle(source, '新标题')).toBe(source)
+  })
+
+  it('保留 CRLF 行尾', () => {
+    const source = '---\r\ntitle: 旧\r\n---\r\n'
+    expect(setFrontMatterTitle(source, '新')).toBe('---\r\ntitle: 新\r\n---\r\n')
   })
 })

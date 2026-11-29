@@ -115,6 +115,10 @@ const config: UserConfigFnPromise = async ({ mode, command }) => ({
 
     port: 7712,
     strictPort: false,
+    // 手机联调走隧道时用 VITE_ALLOWED_HOSTS 放行，例如 VITE_ALLOWED_HOSTS=".trycloudflare.com"；不设则维持 Vite 默认。
+    allowedHosts: process.env.VITE_ALLOWED_HOSTS
+      ? process.env.VITE_ALLOWED_HOSTS.split(',').map((host) => host.trim()).filter(Boolean)
+      : undefined,
   },
 
   preview: {

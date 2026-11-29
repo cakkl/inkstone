@@ -667,6 +667,40 @@ export function replaceWikiLinkTarget(content: string, from: string, to: string)
   return lines.join('\n')
 }
 
+/**
+ * 只改 frontmatter 里 `title` 的值，供「改名时同步属性标题」使用。
+ * 没有 frontmatter、没有 title 字段、或值是块标量（| / >）时原样返回。
+ */
+export function setFrontMatterTitle(content: string, title: string): string {
+  const bom = content.startsWith('\uFEFF') ? '\uFEFF' : ''
+  const source = bom ? content.slice(1) : content
+  const parsed = parseFrontMatter(source)
+  if (parsed.lineOffset === 0 || !Object.prototype.hasOwnProperty.call(parsed.data, 'title')) {
+    return content
+  }
+  const newline = source.includes('\r\n') ? '\r\n' : '\n'
+  const lines = source.split(/\r?\n/)
+  const closing = parsed.lineOffset - 1
+  for (let index = 1; index < closing; index++) {
+    const match = /^title[ \t]*:(.*)$/.exec(lines[index] ?? '')
+    if (!match) continue
+    const value = match[1]!.trim()
+    if (!value || /^[|>][+-]?$/.test(value)) return content
+    lines[index] = `title: ${yamlScalar(title)}`
+    return bom + lines.join(newline)
+  }
+  return content
+}
+
+/** YAML 纯量输出：安全字符保持裸值，否则用双引号转义。 */
+function yamlScalar(value: string): string {
+  const unsafe = value === ''
+    || /^[\s\-?:,[\]{}#&*!|>'"%@`]/.test(value)
+    || /: | #|\t|[\r\n]/.test(value)
+    || /\s$/.test(value)
+  return unsafe ? JSON.stringify(value) : value
+}
+
 export function deriveTitle(content: string, fallback = "Untitled note"): string {
   const { body, meta } = splitFrontMatter(content)
   if (meta.title) return trimTitle(meta.title)
