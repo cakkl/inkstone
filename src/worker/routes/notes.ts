@@ -1,6 +1,6 @@
 import { Hono } from 'hono'
 import { LIMITS } from '@shared/constants'
-import { countText, deriveExcerpt, extractTags, normalizeLinkKey, replaceWikiLinkTarget } from '@shared/markdown-utils'
+import { countText, deriveExcerpt, extractTags, normalizeLinkKey, replaceWikiLinkTarget, setFrontMatterTitle } from '@shared/markdown-utils'
 import { duplicateNoteTitle, linkContext, truncateText, utf8ByteLength } from '@shared/text-utils'
 import type {
   CreateNoteBody,
@@ -421,7 +421,23 @@ notesRoutes.patch('/:id', async (c) => {
     }
   } else if (resolvedTitle !== row.title) {
     newTitle = resolvedTitle
-    push(sets, binds, 'title', newTitle)
+    // 属性标题单向跟随笔记标题：改名时顺手改 frontmatter 里已存在的 title 字段。
+    const synced = setFrontMatterTitle(row.content, newTitle)
+    if (synced !== row.content) {
+      const hash = await sha256Hex(synced)
+      const { words, chars } = countText(synced)
+      contentChanged = true
+      newHash = hash
+      newContent = synced
+      push(sets, binds, 'content', synced)
+      push(sets, binds, 'content_hash', hash)
+      push(sets, binds, 'title', newTitle)
+      push(sets, binds, 'excerpt', deriveExcerpt(synced))
+      push(sets, binds, 'word_count', words)
+      push(sets, binds, 'char_count', chars)
+    } else {
+      push(sets, binds, 'title', newTitle)
+    }
   }
 
   if (body.folderId !== undefined && body.folderId !== row.folder_id) {

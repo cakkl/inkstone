@@ -16,6 +16,6 @@ describe('摘要提示词', () => {
   })
 
   it('提示词版本随内容变化', () => {
-    expect(PROMPT_VERSION).toBe('summary-v4')
+    expect(PROMPT_VERSION).toBe('summary-v5')
   })
 })

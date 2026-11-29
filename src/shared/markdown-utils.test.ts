@@ -6,6 +6,8 @@ import {
   extractTagsResult,
   extractWikiLinks,
   extractWikiLinksResult,
+  noteTextForAi,
+  setFrontMatterTitle,
 } from './markdown-utils'
 
 describe('extractTags', () => {
@@ -139,5 +141,65 @@ describe('countSummaryCharacters', () => {
   it('reaches the 100 character threshold exactly', () => {
     expect(countSummaryCharacters('字'.repeat(99))).toBe(99)
     expect(countSummaryCharacters('字'.repeat(100))).toBe(100)
+  })
+})
+
+describe('setFrontMatterTitle', () => {
+  it('只替换 title 值，其余属性原样保留', () => {
+    const source = '---\ntitle: 旧标题\ntags: [环境]\n---\n\n正文'
+    expect(setFrontMatterTitle(source, '新标题')).toBe('---\ntitle: 新标题\ntags: [环境]\n---\n\n正文')
+  })
+
+  it('值含冒号时加双引号', () => {
+    const source = '---\ntitle: 旧\n---\n'
+    expect(setFrontMatterTitle(source, 'MSYS2: 环境配置')).toBe('---\ntitle: "MSYS2: 环境配置"\n---\n')
+  })
+
+  it('没有 frontmatter、没有 title 字段或标题未变时原样返回', () => {
+    expect(setFrontMatterTitle('正文', '新标题')).toBe('正文')
+    expect(setFrontMatterTitle('---\ntags: [a]\n---\n正文', '新标题')).toBe('---\ntags: [a]\n---\n正文')
+    expect(setFrontMatterTitle('---\ntitle: 同名\n---\n', '同名')).toBe('---\ntitle: 同名\n---\n')
+  })
+
+  it('块标量值不改写', () => {
+    const source = '---\ntitle: >\n  多行\n  标题\n---\n'
+    expect(setFrontMatterTitle(source, '新标题')).toBe(source)
+  })
+
+  it('保留 CRLF 行尾', () => {
+    const source = '---\r\ntitle: 旧\r\n---\r\n'
+    expect(setFrontMatterTitle(source, '新')).toBe('---\r\ntitle: 新\r\n---\r\n')
+  })
+})
+
+describe('noteTextForAi', () => {
+  it('剥掉属性块，只留正文', () => {
+    expect(noteTextForAi('---\ntitle: 属性标题\ncssclass: wide\n---\n\n正文段落')).toBe('正文段落')
+  })
+
+  it('把 tags 与 aliases 提成一行放在正文前', () => {
+    const source = '---\ntags: [环境, 演示]\naliases: 别名甲, 别名乙\n---\n\n正文'
+    expect(noteTextForAi(source)).toBe('Tags: 环境, 演示\nAliases: 别名甲, 别名乙\n\n正文')
+  })
+
+  it('tags 写成逗号字符串也能识别，并去重', () => {
+    expect(noteTextForAi('---\ntags: 环境, 环境 , 归档\n---\n正文')).toBe('Tags: 环境, 归档\n\n正文')
+  })
+
+  it('没有 frontmatter 时原样返回', () => {
+    expect(noteTextForAi('纯正文\n第二行')).toBe('纯正文\n第二行')
+  })
+
+  it('只有属性没有正文时只留标签行', () => {
+    expect(noteTextForAi('---\ntags: [环境]\n---\n')).toBe('Tags: 环境')
+  })
+
+  it('剥完为空时退回原文，不送空字符串', () => {
+    const source = '---\ntitle: 只有属性\n---\n'
+    expect(noteTextForAi(source)).toBe(source)
+  })
+
+  it('属性块非法时也不把 YAML 原文漏给 AI', () => {
+    expect(noteTextForAi('---\ntags: [未闭合\n---\n\n正文')).toBe('正文')
   })
 })

@@ -667,6 +667,66 @@ export function replaceWikiLinkTarget(content: string, from: string, to: string)
   return lines.join('\n')
 }
 
+/**
+ * 只改 frontmatter 里 `title` 的值，供「改名时同步属性标题」使用。
+ * 没有 frontmatter、没有 title 字段、或值是块标量（| / >）时原样返回。
+ */
+export function setFrontMatterTitle(content: string, title: string): string {
+  const bom = content.startsWith('\uFEFF') ? '\uFEFF' : ''
+  const source = bom ? content.slice(1) : content
+  const parsed = parseFrontMatter(source)
+  if (parsed.lineOffset === 0 || !Object.prototype.hasOwnProperty.call(parsed.data, 'title')) {
+    return content
+  }
+  const newline = source.includes('\r\n') ? '\r\n' : '\n'
+  const lines = source.split(/\r?\n/)
+  const closing = parsed.lineOffset - 1
+  for (let index = 1; index < closing; index++) {
+    const match = /^title[ \t]*:(.*)$/.exec(lines[index] ?? '')
+    if (!match) continue
+    const value = match[1]!.trim()
+    if (!value || /^[|>][+-]?$/.test(value)) return content
+    lines[index] = `title: ${yamlScalar(title)}`
+    return bom + lines.join(newline)
+  }
+  return content
+}
+
+/** YAML 纯量输出：安全字符保持裸值，否则用双引号转义。 */
+function yamlScalar(value: string): string {
+  const unsafe = value === ''
+    || /^[\s\-?:,[\]{}#&*!|>'"%@`]/.test(value)
+    || /: | #|\t|[\r\n]/.test(value)
+    || /\s$/.test(value)
+  return unsafe ? JSON.stringify(value) : value
+}
+
+/**
+ * 送 AI（摘要、向量）的文本：去掉 YAML 属性块，只把 tags / aliases 提成一行标签留在最前。
+ * 属性块对模型是噪音，还会占掉输入长度上限；无属性或属性块超限时原样返回。
+ */
+export function noteTextForAi(content: string): string {
+  const parsed = parseFrontMatter(content)
+  if (parsed.lineOffset === 0) return content
+  const header: string[] = []
+  const tags = frontMatterList(parsed.data.tags)
+  if (tags.length) header.push(`Tags: ${tags.join(', ')}`)
+  const aliases = frontMatterList(parsed.data.aliases)
+  if (aliases.length) header.push(`Aliases: ${aliases.join(', ')}`)
+  const body = parsed.body.trim()
+  const text = header.length ? (body ? `${header.join('\n')}\n\n${body}` : header.join('\n')) : body
+  // 剥完什么都不剩时退回原文：宁可带噪也别送空字符串。
+  return text || content
+}
+
+/** 属性值里的字符串列表；字符串按逗号拆开，其他类型忽略。 */
+function frontMatterList(value: unknown): string[] {
+  const items = Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === 'string')
+    : typeof value === 'string' ? value.split(',') : []
+  return [...new Set(items.map((item) => item.trim()).filter(Boolean))]
+}
+
 export function deriveTitle(content: string, fallback = "Untitled note"): string {
   const { body, meta } = splitFrontMatter(content)
   if (meta.title) return trimTitle(meta.title)

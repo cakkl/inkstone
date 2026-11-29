@@ -22,6 +22,7 @@ import { Preview } from '../preview/Preview';
 import { Outline } from '../preview/Outline';
 import { SplitResizer } from '../shell/Resizer';
 import { EditorToolbar } from './EditorToolbar';
+import { FrontMatterTitleNotice } from './frontmatter-title-notice';
 import { BacklinksPanel } from './BacklinksPanel';
 import { SummaryPanel } from '../summary/SummaryPanel';
 import { NoteSettingsDrawer } from '../summary/NoteSettingsDrawer';
@@ -462,6 +463,7 @@ export function Workspace({ onMobileBack, pane = 'active', grouped = false, }: {
                 else event.currentTarget.blur();
             }}
           />)}
+          <FrontMatterTitleNotice noteId={note.id} noteTitle={note.title} content={content}/>
           {note.isStarred && <Star size={11} className="shrink-0 fill-current text-[var(--warning)]"/>}
           {!grouped && (<span className="hidden shrink-0 text-[11px] text-[var(--text-quaternary)] md:inline">
               {updatedTime}
