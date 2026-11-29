@@ -208,11 +208,15 @@ export interface StoredNoteSummary {
   updatedAt: number
 }
 
-/** 单篇摘要设置，随笔记同步供客户端本地推导策略。 */
+/** 单篇 AI 设置，随笔记同步供客户端本地推导策略。 */
 export interface NoteSummarySettings {
   summaryEnabled: boolean | null
   aiMode: AiSummaryNoteMode
   autoGenerate: boolean | null
+  /** 这篇是否允许任何 AI 处理；关闭时摘要与语义索引全部停用。 */
+  aiEnabled?: boolean
+  /** 这篇是否允许进语义索引。 */
+  aiSearchEnabled?: boolean
 }
 
 export interface AiSummaryVersion {
@@ -248,6 +252,8 @@ export interface AiNoteSummaryResponse {
     summaryEnabled: boolean | null
     aiMode: AiSummaryNoteMode
     autoGenerate: boolean | null
+    aiEnabled: boolean
+    aiSearchEnabled: boolean
   }
 }
 
@@ -755,5 +761,6 @@ export type ApiErrorCode =
   | 'two_factor_setup_expired'
   | 'two_factor_unavailable'
   | 'ai_unavailable'
+  | 'ai_not_configured'
   | 'ai_quota_exhausted'
   | 'ai_failed'

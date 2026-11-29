@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { t } from '../../lib/i18n'
 import { api } from '../../lib/api'
+import { summaryFailure } from '../../lib/summary-errors'
 import { SettingRow, Switch } from '../../components/form'
 import { Button } from '../../components/primitives'
 import { confirm } from '../../components/overlay'
@@ -37,8 +38,8 @@ export function AiSummarySettings() {
       const result = await api.settings.backfillAiSummary()
       setQueueDepth((current) => (current ?? 0) + result.queued)
       toast({ title: t('settings.ai_summary_backfill_queued', { value0: result.queued }) })
-    } catch {
-      toast({ title: t('summary.failed'), tone: 'danger' })
+    } catch (error) {
+      toast(summaryFailure(error))
     } finally {
       setBusy(false)
     }
@@ -72,7 +73,7 @@ export function AiSummarySettings() {
             label={t('settings.ai_summary_enabled')}
           />
         </SettingRow>
-        {instanceAuto && (
+        {instanceAuto && settings.aiSummary.enabled && (
           <>
             <SettingRow
               title={t('settings.ai_summary_auto')}

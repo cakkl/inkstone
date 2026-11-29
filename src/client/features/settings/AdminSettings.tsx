@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { api } from '../../lib/api'
 import { t } from '../../lib/i18n'
+import { summaryFailure } from '../../lib/summary-errors'
 import { SettingRow, Switch } from '../../components/form'
 import { useUi } from '../../store/ui'
 import { useSession } from '../../store/session'
@@ -33,9 +34,14 @@ export function AdminSettings() {
       // 站点信息里也存了实例开关，不同步的话关闭后当前会话仍然看得到相关设置项。
       const site = useSession.getState().site
       if (site) useSession.setState({ site: { ...site, aiSummary: next } })
-      toast({ title: t('summary.saved') })
-    } catch {
-      toast({ title: t('summary.failed'), tone: 'danger' })
+      // 总开关按动作提示，其余字段仍算一次普通保存。
+      toast({
+        title: patch.enabled === undefined
+          ? t('summary.saved')
+          : t(patch.enabled ? 'settings.ai_summary_switched_on' : 'settings.ai_summary_switched_off'),
+      })
+    } catch (error) {
+      toast(summaryFailure(error))
     } finally {
       setBusy(false)
     }

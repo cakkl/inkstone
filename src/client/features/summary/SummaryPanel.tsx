@@ -2,8 +2,9 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { ChevronDown, History, Sparkles } from 'lucide-react'
 import { computeSummaryPolicy, DEFAULT_NOTE_SUMMARY_SETTINGS } from '@shared/summary-policy'
 import type { AiNoteSummaryResponse, AiSummaryVersion } from '@shared/types'
-import { api, ApiError } from '../../lib/api'
+import { api } from '../../lib/api'
 import { t } from '../../lib/i18n'
+import { summaryFailure } from '../../lib/summary-errors'
 import { cn } from '../../lib/cn'
 import { useBreakpoint } from '../../lib/hooks'
 import { Button, IconButton } from '../../components/primitives'
@@ -106,17 +107,7 @@ export function SummaryPanel({ noteId, updatedAt, disabled, editable = false, in
   }, [noteId, updatedAt, refreshToken, aiSettings.enabled, aiSettings.autoGenerate, siteAi?.enabled])
 
   const reportFailure = useCallback((error: unknown) => {
-    if (error instanceof ApiError && error.isOffline) {
-      toast({ title: t('summary.offline'), tone: 'warning' })
-      return
-    }
-    const code = error instanceof ApiError ? error.code : ''
-    const message = code === 'ai_quota_exhausted'
-      ? t('summary.quota')
-      : code === 'ai_unavailable'
-        ? t('summary.unavailable')
-        : t('summary.failed')
-    toast({ title: message, tone: 'danger' })
+    toast(summaryFailure(error))
   }, [toast])
 
   const generate = useCallback(async (mode: 'fresh' | 'refine', text?: string) => {

@@ -5,6 +5,7 @@ import {
   decodeVector,
   extractEmbedding,
   fuseByRrf,
+  noteIndexQueueStatement,
 } from '../src/worker/mcp/ai-search'
 
 describe('cosineSimilarity', () => {
@@ -56,6 +57,36 @@ describe('vector encoding', () => {
     const original = new Float32Array([1.5, -2.25, 3.125])
     const decoded = decodeVector(encodeVector(original))
     expect(Array.from(decoded)).toEqual(Array.from(original))
+  })
+})
+
+describe('noteIndexQueueStatement', () => {
+  const captureGuard = (kind: 'embed' | 'delete') => {
+    const statements: string[] = []
+    const db = {
+      prepare(sql: string) {
+        statements.push(sql)
+        return { bind: () => ({}) }
+      },
+    } as unknown as D1Database
+    noteIndexQueueStatement(db, 'u1', 'n1', kind)
+    return statements[0] ?? ''
+  }
+
+  it('单篇关闭 AI 或语义搜索时不入队', () => {
+    const sql = captureGuard('embed')
+    expect(sql).toContain('note_ai_settings')
+  })
+
+  it('MCP 关闭不影响入队：脏笔记先记下，由计算层跳过', () => {
+    const sql = captureGuard('embed')
+    expect(sql).not.toContain('mcp-enabled-v1')
+  })
+
+  it('删除任务不受开关影响，仍会清掉残留向量', () => {
+    const sql = captureGuard('delete')
+    expect(sql).not.toContain('mcp-enabled-v1')
+    expect(sql).toContain('ai_note_embeddings')
   })
 })
 
