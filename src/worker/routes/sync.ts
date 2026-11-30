@@ -7,7 +7,7 @@ import { ApiError } from '../lib/errors'
 import { clampInt } from '../lib/request'
 import { requireAuth } from '../middleware/auth'
 import { attachNoteSummaries, loadNoteSummaryBundles } from '../summary/sync-rows'
-import { attachFolderNoteSettings, loadAllFolderNoteSettings } from '../summary/policy'
+import { attachFolderNoteSettings, computeEffectiveFolderSettings, loadAllFolderNoteSettings } from '../summary/policy'
 
 export const syncRoutes = new Hono<AppBindings>()
 
@@ -169,6 +169,8 @@ syncRoutes.get('/', requireAuth, async (c) => {
   const bundles = await loadNoteSummaryBundles(c.env.DB, userId, notes.map((note) => note.id))
   // 文件夹默认设置必须随同步下发：缺了它客户端会丢掉设置、再被下次拉取补回（界面闪烁）。
   const folderSettings = await loadAllFolderNoteSettings(c.env.DB, userId)
+  const folderTree = await loadFolderTree(c.env.DB, userId)
+  const effectiveFolderSettings = computeEffectiveFolderSettings(folderTree, folderSettings)
   const body: SyncResponse = {
     cursor,
     full: false,
@@ -179,7 +181,7 @@ syncRoutes.get('/', requireAuth, async (c) => {
     profileChanged,
     siteChanged,
     notes: attachNoteSummaries(notes.map(toNoteSummary), bundles),
-    folders: folders.map((row) => attachFolderNoteSettings(toFolder(row), folderSettings)),
+    folders: folders.map((row) => attachFolderNoteSettings(toFolder(row), folderSettings, effectiveFolderSettings)),
     tags: tags.map(toTag),
     links: await loadLinks(c.env.DB, userId, notes.map((note) => note.id)),
     deletions,
@@ -248,6 +250,10 @@ async function fullSnapshot(
   const hasMore = notes.results.length > LIMITS.syncBatchSize
   const bundles = await loadNoteSummaryBundles(db, userId, pageNotes.map((note) => note.id))
   const folderSettings = await loadAllFolderNoteSettings(db, userId)
+  const effectiveFolderSettings = computeEffectiveFolderSettings(
+    folders.results.map((row) => ({ id: row.id, parentId: row.parent_id })),
+    folderSettings,
+  )
 
   return {
     cursor,
@@ -259,7 +265,7 @@ async function fullSnapshot(
     profileChanged: true,
     siteChanged: true,
     notes: attachNoteSummaries(pageNotes.map(toNoteSummary), bundles),
-    folders: folders.results.map((row) => attachFolderNoteSettings(toFolder(row), folderSettings)),
+    folders: folders.results.map((row) => attachFolderNoteSettings(toFolder(row), folderSettings, effectiveFolderSettings)),
     tags: tags.results.map(toTag),
     links: await loadLinks(db, userId, pageNotes.map((note) => note.id)),
     deletions: [],
@@ -269,6 +275,18 @@ async function fullSnapshot(
 
 function placeholders(count: number, start: number): string {
   return Array.from({ length: count }, (_, i) => `?${start + i}`).join(', ')
+}
+
+/** 生效值要沿父级解析，因此需要整棵树（不限当前页）。 */
+async function loadFolderTree(
+  db: D1Database,
+  userId: string,
+): Promise<{ id: string; parentId: string | null }[]> {
+  const { results } = await db
+    .prepare(`SELECT id, parent_id FROM folders WHERE user_id = ?1 AND deleted_at IS NULL`)
+    .bind(userId)
+    .all<{ id: string; parent_id: string | null }>()
+  return results.map((row) => ({ id: row.id, parentId: row.parent_id }))
 }
 
 async function loadLinks(db: D1Database, userId: string, sourceIds: string[]): Promise<SyncLink[]> {

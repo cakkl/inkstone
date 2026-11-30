@@ -268,8 +268,10 @@ export interface Folder {
   updatedAt: number
 
   noteCount?: number
-  /** 新建笔记时套用的默认设置；缺省表示该文件夹不指定。 */
+  /** 新建笔记时套用的默认设置；缺省表示「跟随父文件夹」。 */
   noteSettings?: FolderNoteSettings | null
+  /** 沿父级解析后的生效值；跟随时就是父级的设置。 */
+  noteSettingsEffective?: FolderNoteSettings | null
 }
 
 /**
@@ -282,6 +284,11 @@ export interface FolderNoteSettings {
   autoGenerate: boolean | null
   aiEnabled: boolean | null
   aiSearchEnabled: boolean | null
+}
+
+/** 文件夹设置的局部更新：`followParent` 为 true 时删行（跟随父级）。 */
+export interface FolderNoteSettingsPatch extends Partial<FolderNoteSettings> {
+  followParent?: boolean
 }
 
 export interface Tag {

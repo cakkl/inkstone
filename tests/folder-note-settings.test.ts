@@ -68,6 +68,12 @@ function storedFlags(noteId: string) {
     .get(noteId, userId) as Record<string, number | null> | undefined
 }
 
+function storedFolderFlags(id: string) {
+  return sqlite
+    .prepare(`SELECT * FROM folder_note_settings WHERE folder_id = ? AND user_id = ?`)
+    .get(id, userId) as Record<string, number | null> | undefined
+}
+
 beforeEach(async () => {
   vi.stubGlobal('crypto', webcrypto)
   sqlite = new DatabaseSync(':memory:')
@@ -77,6 +83,75 @@ beforeEach(async () => {
     VALUES ('${userId}', 'admin', 'x', 'admin', 'Admin', '', 'owner', '{}', 1, 1)`)
   sqlite.exec(`INSERT INTO folders (id, user_id, parent_id, name, position, created_at, updated_at)
     VALUES ('${folderId}', '${userId}', NULL, '私密', 1000, 1, 1)`)
+})
+
+describe('跟随父文件夹', () => {
+  const childId = 'd'.repeat(26)
+  const grandChildId = 'e'.repeat(26)
+
+  function addFolders() {
+    sqlite.exec(`INSERT INTO folders (id, user_id, parent_id, name, position, created_at, updated_at)
+      VALUES ('${childId}', '${userId}', '${folderId}', '子', 1000, 1, 1)`)
+    sqlite.exec(`INSERT INTO folders (id, user_id, parent_id, name, position, created_at, updated_at)
+      VALUES ('${grandChildId}', '${userId}', '${childId}', '孙', 1000, 1, 1)`)
+  }
+
+  it('没有自己的设置行时沿父级穿透取生效值', async () => {
+    const { resolveFolderNoteSettings } = await import('../src/worker/summary/policy')
+    addFolders()
+    await setFolderNoteFlags(db, userId, folderId, { aiEnabled: false })
+    expect(await resolveFolderNoteSettings(db, userId, grandChildId)).toMatchObject({ aiEnabled: false })
+  })
+
+  it('子级有自己的设置时不再向上找', async () => {
+    const { resolveFolderNoteSettings } = await import('../src/worker/summary/policy')
+    addFolders()
+    await setFolderNoteFlags(db, userId, folderId, { aiEnabled: false })
+    await setFolderNoteFlags(db, userId, childId, { aiEnabled: true })
+    expect(await resolveFolderNoteSettings(db, userId, childId)).toMatchObject({ aiEnabled: true })
+    // 孙级仍然跟随最近的那个有设置的祖先。
+    expect(await resolveFolderNoteSettings(db, userId, grandChildId)).toMatchObject({ aiEnabled: true })
+  })
+
+  it('脱离跟随时用父级生效值播种', async () => {
+    const { updateFolderNoteSettings } = await import('../src/worker/summary/policy')
+    addFolders()
+    await setFolderNoteFlags(db, userId, folderId, { aiEnabled: false, summaryEnabled: true })
+    const seeded = await updateFolderNoteSettings(db, userId, childId, { followParent: false })
+    expect(seeded).toMatchObject({ aiEnabled: false, summaryEnabled: true })
+    expect(storedFolderFlags(childId)?.ai_enabled).toBe(0)
+  })
+
+  it('切回跟随时删掉自己的设置行', async () => {
+    const { updateFolderNoteSettings } = await import('../src/worker/summary/policy')
+    addFolders()
+    await setFolderNoteFlags(db, userId, childId, { aiEnabled: false })
+    expect(await updateFolderNoteSettings(db, userId, childId, { followParent: true })).toBeNull()
+    expect(storedFolderFlags(childId)).toBeUndefined()
+  })
+
+  it('新建笔记使用生效值而不是直接父文件夹自身值', async () => {
+    addFolders()
+    await setFolderNoteFlags(db, userId, folderId, { aiEnabled: false })
+    const response = await post('/api/notes', { title: '孙笔记', content: '正文', folderId: grandChildId })
+    const note = await response.json() as { id: string }
+    expect(storedFlags(note.id)?.ai_enabled).toBe(0)
+  })
+
+  it('不跟随但值全空时不再向上继承', async () => {
+    const { resolveFolderNoteSettings, setFolderNoteFlags: setFlags } = await import('../src/worker/summary/policy')
+    addFolders()
+    await setFlags(db, userId, folderId, { aiEnabled: false })
+    // 空 patch + keepOnEmpty：模拟「脱离跟随但什么都不指定」。
+    await setFlags(db, userId, childId, {}, { keepOnEmpty: true })
+    expect(await resolveFolderNoteSettings(db, userId, childId)).toEqual({
+      summaryEnabled: null,
+      aiMode: null,
+      autoGenerate: null,
+      aiEnabled: null,
+      aiSearchEnabled: null,
+    })
+  })
 })
 
 describe('文件夹默认笔记设置', () => {
@@ -142,15 +217,18 @@ describe('文件夹默认笔记设置', () => {
   })
 
   it('列表与同步接口都能拿到设置（否则同步会把客户端设置冲掉）', async () => {
-    const { attachFolderNoteSettings, loadAllFolderNoteSettings } = await import('../src/worker/summary/policy')
+    const { attachFolderNoteSettings, computeEffectiveFolderSettings, loadAllFolderNoteSettings } = await import('../src/worker/summary/policy')
     await setFolderNoteFlags(db, userId, folderId, { aiEnabled: false, summaryEnabled: true })
-    const map = await loadAllFolderNoteSettings(db, userId)
-    expect(map.get(folderId)?.aiEnabled).toBe(false)
+    const own = await loadAllFolderNoteSettings(db, userId)
+    expect(own.get(folderId)?.aiEnabled).toBe(false)
+    const effective = computeEffectiveFolderSettings([{ id: folderId, parentId: null }], own)
     const attached = attachFolderNoteSettings(
       { id: folderId, parentId: null, name: '私密', icon: null, color: null, position: 1, createdAt: 1, updatedAt: 1 },
-      map,
+      own,
+      effective,
     )
     expect(attached.noteSettings?.summaryEnabled).toBe(true)
     expect(attached.noteSettings?.aiEnabled).toBe(false)
+    expect(attached.noteSettingsEffective?.aiEnabled).toBe(false)
   })
 })

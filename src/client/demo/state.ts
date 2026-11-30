@@ -7,6 +7,7 @@ import type {
   BackupRun,
   BackupTarget,
   Folder,
+  FolderNoteSettings,
   Note,
   NoteSummary,
   NoteVersion,
@@ -156,8 +157,21 @@ export function listFolders(state: DemoState): Folder[] {
       noteCount: [...state.notes.values()].filter(
         (note) => note.folderId === item.id && note.deletedAt === null,
       ).length,
+      // 跟随时客户端靠生效值显示父级设置，demo 侧也要算出来。
+      noteSettingsEffective: effectiveFolderSettings(state, item.id),
     }))
     .sort((left, right) => left.position - right.position || left.createdAt - right.createdAt || left.id.localeCompare(right.id))
+}
+
+export function effectiveFolderSettings(state: DemoState, folderId: string): FolderNoteSettings | null {
+  let cursor: string | null = folderId
+  for (let depth = 0; cursor && depth <= 12; depth += 1) {
+    const folder = state.folders.get(cursor)
+    if (!folder) return null
+    if (folder.noteSettings) return folder.noteSettings
+    cursor = folder.parentId
+  }
+  return null
 }
 
 export function listTags(state: DemoState): Tag[] {

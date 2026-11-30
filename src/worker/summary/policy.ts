@@ -1,4 +1,4 @@
-import { mergeSettings } from '@shared/constants'
+import { LIMITS, mergeSettings } from '@shared/constants'
 import { computeSummaryPolicy, type SummaryPolicy } from '@shared/summary-policy'
 import type { AiSummaryNoteMode, Folder, FolderNoteSettings, NoteSummarySettings } from '@shared/types'
 import { getAiSummarySettings } from '../lib/instance-settings'
@@ -159,6 +159,43 @@ export async function loadFolderNoteFlags(
   }
 }
 
+/**
+ * 写入文件夹设置：`followParent: true` 删行；`false` 且自己没有值时，先用父级生效值播种。
+ */
+export async function updateFolderNoteSettings(
+  db: D1Database,
+  userId: string,
+  folderId: string,
+  input: { followParent?: boolean; patch?: Partial<FolderNoteSettings> },
+): Promise<FolderNoteSettings | null> {
+  if (input.followParent === true) {
+    await db
+      .prepare(`DELETE FROM folder_note_settings WHERE folder_id = ?1 AND user_id = ?2`)
+      .bind(folderId, userId)
+      .run()
+    return null
+  }
+  const current = await loadFolderNoteFlags(db, userId, folderId)
+  const base = current ?? (input.followParent === false
+    ? await resolveParentNoteSettings(db, userId, folderId)
+    : null)
+  return setFolderNoteFlags(db, userId, folderId, { ...(base ?? {}), ...(input.patch ?? {}) }, { keepOnEmpty: true })
+}
+
+/** 取「父文件夹的生效值」，用于脱离跟随时播种。 */
+async function resolveParentNoteSettings(
+  db: D1Database,
+  userId: string,
+  folderId: string,
+): Promise<FolderNoteSettings | null> {
+  const row = await db
+    .prepare(`SELECT parent_id FROM folders WHERE id = ?1 AND user_id = ?2 AND deleted_at IS NULL`)
+    .bind(folderId, userId)
+    .first<{ parent_id: string | null }>()
+  if (!row?.parent_id) return null
+  return resolveFolderNoteSettings(db, userId, row.parent_id)
+}
+
 /** 全部为 NULL 视为「没有设置」：存进去只会白占一行，直接删除。 */
 export function isFolderNoteSettingsEmpty(value: FolderNoteSettings): boolean {
   return value.summaryEnabled === null
@@ -174,6 +211,7 @@ export async function setFolderNoteFlags(
   userId: string,
   folderId: string,
   patch: Partial<FolderNoteSettings>,
+  options: { keepOnEmpty?: boolean } = {},
 ): Promise<FolderNoteSettings | null> {
   const current = await loadFolderNoteFlags(db, userId, folderId) ?? {
     summaryEnabled: null,
@@ -189,7 +227,7 @@ export async function setFolderNoteFlags(
     aiEnabled: patch.aiEnabled === undefined ? current.aiEnabled : patch.aiEnabled,
     aiSearchEnabled: patch.aiSearchEnabled === undefined ? current.aiSearchEnabled : patch.aiSearchEnabled,
   }
-  if (isFolderNoteSettingsEmpty(next)) {
+  if (isFolderNoteSettingsEmpty(next) && !options.keepOnEmpty) {
     await db
       .prepare(`DELETE FROM folder_note_settings WHERE folder_id = ?1 AND user_id = ?2`)
       .bind(folderId, userId)
@@ -225,6 +263,85 @@ export async function setFolderNoteFlags(
   return next
 }
 
+/**
+ * 生效值：沿 parent 向上找第一个「有设置行」的文件夹。没有行 = 跟随父级（默认状态），
+ * 所以不需要额外的 follow 标记。深度受 `folderDepthMax` 限制，天然有界。
+ */
+export async function resolveFolderNoteSettings(
+  db: D1Database,
+  userId: string,
+  folderId: string,
+): Promise<FolderNoteSettings | null> {
+  const { results } = await db
+    .prepare(
+      `WITH RECURSIVE chain(id, parent_id, depth) AS (
+         SELECT id, parent_id, 1 FROM folders
+          WHERE id = ?1 AND user_id = ?2 AND deleted_at IS NULL
+         UNION ALL
+         SELECT f.id, f.parent_id, c.depth + 1
+           FROM folders f JOIN chain c ON f.id = c.parent_id
+          WHERE f.user_id = ?2 AND f.deleted_at IS NULL AND c.depth < ?3
+       )
+       SELECT c.id, s.folder_id IS NOT NULL AS has_row,
+              s.summary_enabled, s.auto_mode, s.auto_generate, s.ai_enabled, s.ai_search_enabled
+         FROM chain c
+         LEFT JOIN folder_note_settings s ON s.folder_id = c.id AND s.user_id = ?2
+        ORDER BY c.depth ASC`,
+    )
+    .bind(folderId, userId, LIMITS.folderDepthMax + 1)
+    .all<{
+      id: string
+      has_row: number
+      summary_enabled: number | null
+      auto_mode: string | null
+      auto_generate: number | null
+      ai_enabled: number | null
+      ai_search_enabled: number | null
+    }>()
+  for (const row of results) {
+    // 有行即权威（全空 = 不跟随且各项跟随用户默认），不再往上找。
+    if (!row.has_row) continue
+    return {
+      summaryEnabled: parseFlag(row.summary_enabled),
+      aiMode: row.auto_mode === 'enabled' || row.auto_mode === 'disabled' ? row.auto_mode : null,
+      autoGenerate: parseFlag(row.auto_generate),
+      aiEnabled: parseFlag(row.ai_enabled),
+      aiSearchEnabled: parseFlag(row.ai_search_enabled),
+    }
+  }
+  return null
+}
+
+/**
+ * 给定文件夹树与各自设置，算出每个文件夹的生效值（纯函数，列表与同步共用）。
+ */
+export function computeEffectiveFolderSettings(
+  folders: readonly { id: string; parentId: string | null }[],
+  own: Map<string, FolderNoteSettings>,
+): Map<string, FolderNoteSettings> {
+  const parents = new Map(folders.map((folder) => [folder.id, folder.parentId]))
+  const effective = new Map<string, FolderNoteSettings>()
+  const resolving = new Set<string>()
+  const resolve = (id: string): FolderNoteSettings | null => {
+    if (effective.has(id)) return effective.get(id)!
+    if (resolving.has(id)) return null
+    const ownSettings = own.get(id)
+    if (ownSettings) {
+      effective.set(id, ownSettings)
+      return ownSettings
+    }
+    const parentId = parents.get(id) ?? null
+    if (!parentId) return null
+    resolving.add(id)
+    const inherited = resolve(parentId)
+    resolving.delete(id)
+    if (inherited) effective.set(id, inherited)
+    return inherited
+  }
+  for (const folder of folders) resolve(folder.id)
+  return effective
+}
+
 /** 批量读取某用户的文件夹默认设置；列表与同步接口共用，避免两处口径不同。 */
 export async function loadAllFolderNoteSettings(
   db: D1Database,
@@ -257,13 +374,16 @@ export async function loadAllFolderNoteSettings(
   return map
 }
 
-/** 有设置才挂上去：`noteSettings` 缺席表示「该文件夹不指定」。 */
+/** 挂上自身设置与生效值：`noteSettings` 缺席 = 跟随父文件夹。 */
 export function attachFolderNoteSettings(
   folder: Folder,
-  settings: Map<string, FolderNoteSettings>,
+  own: Map<string, FolderNoteSettings>,
+  effective: Map<string, FolderNoteSettings>,
 ): Folder {
-  const value = settings.get(folder.id)
+  const value = own.get(folder.id)
   if (value) folder.noteSettings = value
+  const resolved = effective.get(folder.id)
+  folder.noteSettingsEffective = resolved ?? null
   return folder
 }
 

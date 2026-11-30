@@ -29,7 +29,7 @@ import { assertContentSize, clampInt, JSON_BODY_LIMITS, readJson } from '../lib/
 import { requireAuth } from '../middleware/auth'
 import { aiDeleteNeededSql, enqueueNoteIndex, noteIndexQueueStatement } from '../mcp/ai-search'
 import { enqueueSummary, dropQueuedSummary } from '../summary/queue'
-import { insertNoteFlags, loadFolderNoteFlags, resolveNewNoteFlags } from '../summary/policy'
+import { insertNoteFlags, resolveFolderNoteSettings, resolveNewNoteFlags } from '../summary/policy'
 import { summarySourceHash } from '../summary/service'
 import { attachNoteSummaries, loadNoteSummaryBundles } from '../summary/sync-rows'
 
@@ -301,8 +301,8 @@ notesRoutes.post('/', async (c) => {
   const { words, chars } = countText(content)
   const hash = await sha256Hex(content)
   const folderId = await resolveFolderId(c.env.DB, userId, body.folderId ?? null)
-  // 设置来源：显式传入 > 文件夹默认 > 不写行（保持跟随用户）。
-  const folderSettings = folderId ? await loadFolderNoteFlags(c.env.DB, userId, folderId) : null
+  // 设置来源：显式传入 > 文件夹生效值（沿父级）> 不写行（保持跟随用户）。
+  const folderSettings = folderId ? await resolveFolderNoteSettings(c.env.DB, userId, folderId) : null
   const noteFlags = resolveNewNoteFlags(folderSettings, body.noteSettings)
 
   const insert = c.env.DB.prepare(

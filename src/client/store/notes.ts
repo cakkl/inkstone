@@ -4,7 +4,7 @@ import { useMemo } from 'react';
 import { countText, deriveExcerpt, extractTags, normalizeLinkKey, sortTagNames } from '@shared/markdown-utils';
 import { duplicateNoteTitle } from '@shared/text-utils';
 import { LIMITS } from '@shared/constants';
-import type { AppLocale, Folder, FolderNoteSettings, Note, NoteSummary, SortKey, SortOrder, SyncDeletion, SyncLink, SyncResponse, Tag, ViewKind, } from '@shared/types';
+import type { AppLocale, Folder, FolderNoteSettings, FolderNoteSettingsPatch, Note, NoteSummary, SortKey, SortOrder, SyncDeletion, SyncLink, SyncResponse, Tag, ViewKind, } from '@shared/types';
 import { api, ApiError, CLIENT_ID } from '../lib/api';
 import { localDb, publishBroadcast, SHELL_VERSION, type BroadcastPayload, type FolderOutboxItem, type NotePatchOutboxItem, type OutboxItem } from '../lib/db';
 import { folderDescendantIds } from '../lib/folders';
@@ -71,7 +71,7 @@ interface NotesState {
         beforeId?: string | null;
         icon?: string | null;
         color?: string | null;
-        noteSettings?: Partial<FolderNoteSettings>;
+        noteSettings?: FolderNoteSettingsPatch;
     }) => boolean;
     deleteFolder: (id: string) => boolean;
     refreshFolders: () => Promise<void>;
@@ -386,8 +386,8 @@ export const useNotes = create<NotesState>((set, get) => ({
             const links = mergeNoteLinks(state.links, payload.links, payload.notes, payload.deletions);
             const replaceFacets = payload.full || payload.facetsFull;
             const remoteFolders = replaceFacets
-                ? reconcileList(state.folders, payload.folders, folderEqual)
-                : mergeById(state.folders, payload.folders, payload.deletions, 'folder', folderEqual);
+                ? reconcileList(state.folders, payload.folders, folderEqual, folderPreferLocal)
+                : mergeById(state.folders, payload.folders, payload.deletions, 'folder', folderEqual, folderPreferLocal);
             const folders = applyPendingFolderMutations(remoteFolders);
             const tags = applyTagCounts(
                 replaceFacets
@@ -1249,7 +1249,7 @@ export const useNotes = create<NotesState>((set, get) => ({
             set((state) => {
                 if (sequence !== folderRefreshSequence || generation !== folderStateGeneration)
                     return state;
-                const next = applyPendingFolderMutations(reconcileList(state.folders, folders, folderEqual));
+                const next = applyPendingFolderMutations(reconcileList(state.folders, folders, folderEqual, folderPreferLocal));
                 if (next === state.folders)
                     return state;
                 folderStateGeneration++;
@@ -1628,7 +1628,7 @@ type FolderMutationPatch = {
     beforeId?: string | null;
     icon?: string | null;
     color?: string | null;
-    noteSettings?: Partial<FolderNoteSettings>;
+    noteSettings?: FolderNoteSettingsPatch;
 };
 function applyOptimisticFolderPatch(folders: Folder[], id: string, patch: FolderMutationPatch): Folder[] {
     const current = folders.find((folder) => folder.id === id);
@@ -1653,10 +1653,13 @@ function applyOptimisticFolderPatch(folders: Folder[], id: string, patch: Folder
 /** 乐观合并：`undefined` 不变，`null` 清空；全部清空后不再保留设置对象。 */
 function mergeFolderNoteSettings(
     current: FolderNoteSettings | null,
-    patch: Partial<FolderNoteSettings> | undefined,
+    patch: FolderNoteSettingsPatch | undefined,
 ): FolderNoteSettings | null {
     if (!patch)
         return current;
+    // followParent = true ⇒ 跟随父级，不要自己的行。
+    if (patch.followParent === true)
+        return null;
     const base: FolderNoteSettings = current ?? {
         summaryEnabled: null,
         aiMode: null,
@@ -1671,9 +1674,8 @@ function mergeFolderNoteSettings(
         aiEnabled: patch.aiEnabled === undefined ? base.aiEnabled : patch.aiEnabled,
         aiSearchEnabled: patch.aiSearchEnabled === undefined ? base.aiSearchEnabled : patch.aiSearchEnabled,
     };
-    const empty = next.summaryEnabled === null && next.aiMode === null && next.autoGenerate === null
-        && next.aiEnabled === null && next.aiSearchEnabled === null;
-    return empty ? null : next;
+    // 不跟随之后即便全空也要保留一行，否则会被当成「跟随」。
+    return next;
 }
 function insertionPositionForFolders(folders: Folder[], id: string, parentId: string | null, beforeId: string | null): number {
     const siblings = folders
@@ -3044,11 +3046,15 @@ function mergeDirtySummary(current: NoteSummary | undefined, incoming: NoteSumma
 }
 function reconcileList<T extends {
     id: string;
-}>(current: T[], incoming: T[], equal: (a: T, b: T) => boolean): T[] {
+}>(current: T[], incoming: T[], equal: (a: T, b: T) => boolean, preferLocal?: (local: T, remote: T) => boolean): T[] {
     const byId = new Map(current.map((item) => [item.id, item]));
     const next = incoming.map((item) => {
         const existing = byId.get(item.id);
-        return existing && equal(existing, item) ? existing : item;
+        if (!existing)
+            return item;
+        if (preferLocal?.(existing, item))
+            return existing;
+        return equal(existing, item) ? existing : item;
     });
     return next.length === current.length && next.every((item, index) => item === current[index])
         ? current
@@ -3059,12 +3065,12 @@ function mergeById<T extends {
 }>(current: T[], incoming: T[], deletions: {
     entity: string;
     id: string;
-}[], entity: string, equal: (a: T, b: T) => boolean): T[] {
+}[], entity: string, equal: (a: T, b: T) => boolean, preferLocal?: (local: T, remote: T) => boolean): T[] {
     const currentMap = new Map(current.map((item) => [item.id, item]));
     let map: Map<string, T> | null = null;
     for (const item of incoming) {
         const existing = currentMap.get(item.id);
-        if (existing && equal(existing, item))
+        if (existing && (preferLocal?.(existing, item) || equal(existing, item)))
             continue;
         if (!map)
             map = new Map(currentMap);
@@ -3078,6 +3084,10 @@ function mergeById<T extends {
         map.delete(deletion.id);
     }
     return map ? [...map.values()] : current;
+}
+/** 在途同步可能带着写入前的快照：本地更新时间更新时保留本地，避免把刚保存的设置冲回旧值。 */
+function folderPreferLocal(a: Folder, b: Folder): boolean {
+    return a.updatedAt > b.updatedAt;
 }
 function folderEqual(a: Folder, b: Folder): boolean {
     return (a.id === b.id &&
