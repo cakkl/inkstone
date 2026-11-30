@@ -231,11 +231,18 @@ foldersRoutes.patch('/:id', async (c) => {
     }
   }
   if (!sets.length) {
-    // 只改了笔记默认设置时也要留一条文件夹变更，其他设备才会重取。
+    // 只改了笔记默认设置：也要 bump updated_at，否则客户端会把在途的旧同步当成「新数据」。
     if (settingsChanged) {
-      await c.env.DB.prepare(
-        `INSERT INTO changes (user_id, entity, entity_id, op, at) VALUES (?1, 'folder', ?2, 'upsert', ?3)`,
-      ).bind(userId, id, Date.now()).run()
+      const now = Date.now()
+      await c.env.DB.batch([
+        c.env.DB.prepare(
+          `UPDATE folders SET updated_at = MAX(updated_at + 1, ?3)
+            WHERE id = ?1 AND user_id = ?2 AND deleted_at IS NULL`,
+        ).bind(id, userId, now),
+        c.env.DB.prepare(
+          `INSERT INTO changes (user_id, entity, entity_id, op, at) VALUES (?1, 'folder', ?2, 'upsert', ?3)`,
+        ).bind(userId, id, now),
+      ])
       await broadcastCursor(c)
     }
     return c.json(await loadFolder(c.env.DB, userId, id))
