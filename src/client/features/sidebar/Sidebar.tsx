@@ -2,6 +2,7 @@ import { APP_SHORTCUTS } from '../../lib/shortcuts';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Archive, ArrowDown, ArrowUp, ChevronRight, Clock, CornerUpLeft, FilePlus2, FileText, FolderClosed, FolderInput, FolderOpen, FolderPlus, Hash, Inbox, LogOut, Moon, MoreHorizontal, Palette, PanelLeft, PanelLeftClose, Pencil, Plus, Settings, Star, Sun, Trash2, Waypoints, } from 'lucide-react';
 import { LIMITS } from '@shared/constants';
+import { computeEffectiveFolderSettings } from '@shared/folder-settings';
 import type { NoteSummary, Tag, ViewKind } from '@shared/types';
 import { compareTagNames } from '@shared/markdown-utils';
 import { cn } from '../../lib/cn';
@@ -328,7 +329,19 @@ export function FolderSection({ mobile = false }: { mobile?: boolean }) {
     };
     const movingFolder = movingId ? folders.find((folder) => folder.id === movingId) ?? null : null;
     const appearanceFolder = appearanceId ? folders.find((folder) => folder.id === appearanceId) ?? null : null;
-    const noteSettingsFolder = noteSettingsId ? folders.find((folder) => folder.id === noteSettingsId) ?? null : null;
+    // 生效值本地重算：改父级后子级立即跟着变，不必等下一次同步。
+    const noteSettingsFolder = useMemo(() => {
+        if (!noteSettingsId)
+            return null;
+        const folder = folders.find((item) => item.id === noteSettingsId);
+        if (!folder)
+            return null;
+        const own = new Map(folders
+            .filter((item) => item.noteSettings)
+            .map((item) => [item.id, item.noteSettings!]));
+        const effective = computeEffectiveFolderSettings(folders, own);
+        return { ...folder, noteSettingsEffective: effective.get(folder.id) ?? null };
+    }, [folders, noteSettingsId]);
     const excludedMoveTargets = useMemo(() => {
         if (!movingId)
             return undefined;
