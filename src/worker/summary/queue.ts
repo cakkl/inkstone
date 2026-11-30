@@ -1,7 +1,7 @@
 import { mergeSettings } from '@shared/constants'
 import type { Env } from '../env'
 import { resolveSummaryPolicy } from './policy'
-import { isSummaryDue, nextAvailableAt } from './quiet-window'
+import { isSummaryDue, isSummaryStale, nextAvailableAt } from './quiet-window'
 import { generateSummary, summarySourceHash } from './service'
 import { createWorkersAiProvider, PROMPT_VERSION } from './workers-ai'
 
@@ -14,6 +14,7 @@ interface QueueRow {
   user_id: string
   source_hash: string
   attempts: number
+  created_at: number
   settings: string | null
   title: string | null
   content: string | null
@@ -21,8 +22,8 @@ interface QueueRow {
 }
 
 /**
- * 笔记保存后登记一次自动摘要。已有行就更新时间与指纹，
- * 这样连续修改只会把执行时间往后推，不会堆出多个任务。
+ * 登记一次自动摘要：同一篇只保留一行，排期取较早的一方；
+ * 静默期由 `isSummaryDue` 按最后编辑时间把关，这里不能往后推。
  */
 export async function enqueueSummary(
   db: D1Database,
@@ -52,8 +53,12 @@ export async function enqueueSummary(
        ON CONFLICT(note_id) DO UPDATE SET
          source_hash = excluded.source_hash,
          status = 'pending',
-         available_at = excluded.available_at,
-         attempts = 0,
+         available_at = MIN(note_summary_queue.available_at, excluded.available_at),
+         attempts = CASE
+                      WHEN note_summary_queue.source_hash = excluded.source_hash
+                        THEN note_summary_queue.attempts
+                      ELSE 0
+                    END,
          lease_until = NULL,
          last_error = NULL,
          updated_at = excluded.updated_at
@@ -92,12 +97,13 @@ export async function clearUserQueue(db: D1Database, userId: string): Promise<nu
 }
 
 /**
- * prompt 升版后把旧版本的 AI 摘要重新排队；用户自写的、以及关了自动生成的笔记不动。
- * 每次定时任务跑一遍，重算完写入新版本后自然不再命中。
+ * prompt 升版后把旧版本 AI 摘要重新排队；用户自写、关了自动生成的不动。
+ * 已在队列的跳过；排期按「最后编辑 + 静默期」，用当前时间会被每个 tick 推出窗口。
  */
-export async function requeueSummariesForNewPromptVersion(db: D1Database, now = Date.now()): Promise<number> {
+export async function requeueSummariesForNewPromptVersion(db: D1Database): Promise<number> {
   const { results } = await db.prepare(
-    `SELECT m.note_id, m.user_id, n.title, n.content, u.settings AS settings
+    `SELECT m.note_id, m.user_id, n.title, n.content, n.updated_at AS note_updated_at,
+            u.settings AS settings
        FROM note_summaries m
        JOIN notes n ON n.id = m.note_id AND n.deleted_at IS NULL
        JOIN users u ON u.id = m.user_id
@@ -108,6 +114,10 @@ export async function requeueSummariesForNewPromptVersion(db: D1Database, now = 
         AND (s.summary_enabled IS NULL OR s.summary_enabled = 1)
         AND (s.auto_mode IS NULL OR s.auto_mode != 'disabled')
         AND (s.auto_generate IS NULL OR s.auto_generate = 1)
+        AND NOT EXISTS (
+              SELECT 1 FROM note_summary_queue q
+               WHERE q.note_id = m.note_id AND q.user_id = m.user_id
+                 AND q.status IN ('pending', 'running'))
       ORDER BY m.updated_at ASC
       LIMIT 200`,
   ).bind(PROMPT_VERSION).all<{
@@ -115,6 +125,7 @@ export async function requeueSummariesForNewPromptVersion(db: D1Database, now = 
     user_id: string
     title: string
     content: string
+    note_updated_at: number
     settings: string | null
   }>()
   for (const row of results) {
@@ -124,7 +135,7 @@ export async function requeueSummariesForNewPromptVersion(db: D1Database, now = 
       sourceHash: await summarySourceHash(row.title, row.content),
       settingsRaw: row.settings ?? '{}',
       hasSummary: true,
-      now,
+      now: row.note_updated_at,
     })
   }
   return results.length
@@ -205,8 +216,17 @@ export async function drainSummaryQueue(env: Env, limit = 5, now = Date.now()): 
   const provider = env.AI ? createWorkersAiProvider(env.AI) : null
   if (!provider) return 0
 
+  // 执行中断会把行留在 running，而取数只看 pending：租约过期必须回收，否则永久卡死。
+  await env.DB.prepare(
+    `UPDATE note_summary_queue
+        SET status = 'pending', lease_until = NULL, updated_at = ?2
+      WHERE status = 'running' AND lease_until IS NOT NULL AND lease_until < ?1`,
+  )
+    .bind(now, now)
+    .run()
+
   const { results } = await env.DB.prepare(
-    `SELECT q.note_id, q.user_id, q.source_hash, q.attempts,
+    `SELECT q.note_id, q.user_id, q.source_hash, q.attempts, q.created_at,
             u.settings AS settings, n.title, n.content, n.updated_at
        FROM note_summary_queue q
        JOIN users u ON u.id = q.user_id
@@ -224,6 +244,18 @@ export async function drainSummaryQueue(env: Env, limit = 5, now = Date.now()): 
   for (const row of results) {
     if (row.content === null || row.updated_at === null || row.title === null) {
       await dropQueuedSummary(env.DB, row.user_id, row.note_id)
+      continue
+    }
+    // 积压太久：按当前时间重新排期，而不是立刻补跑。
+    if (isSummaryStale(row.created_at, now)) {
+      await env.DB.prepare(
+        `UPDATE note_summary_queue
+            SET status = 'pending', lease_until = NULL, available_at = ?2,
+                created_at = ?3, updated_at = ?3
+          WHERE note_id = ?1 AND user_id = ?4`,
+      )
+        .bind(row.note_id, nextAvailableAt(now), now, row.user_id)
+        .run()
       continue
     }
     const settings = userSettings(row.settings)
