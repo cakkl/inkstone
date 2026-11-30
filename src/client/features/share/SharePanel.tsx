@@ -88,7 +88,8 @@ export function SharePanel({ onClose, targetNote, onChanged }: {
         };
     }, [note?.id, reload]);
     useEffect(() => () => {
-        noteIdRef.current = null;
+        // 不能清空 noteIdRef：StrictMode 的「卸载→重挂载」会让重挂载那次请求被判过期，
+        // 界面永远停在「读取分享状态」。ref 属于本实例，不需要靠置空隔离。
         loadEpoch.current++;
         mutationEpoch.current++;
         busyRef.current = null;
