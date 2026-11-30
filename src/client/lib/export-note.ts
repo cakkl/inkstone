@@ -56,9 +56,12 @@ function markdownDocument(note: { title: string; content: string }): string {
   return `${frontMatter(note.title)}${note.content}`
 }
 
-export async function exportNoteAsMarkdown(note: { title: string; content: string }): Promise<number> {
+export async function exportNoteAsMarkdown(
+  note: { title: string; content: string },
+  rewriteUrl?: UrlRewriter,
+): Promise<number> {
   const name = safeFileName(note.title.trim()) || 'note'
-  const entries = await collectAttachments(note.content)
+  const entries = await collectAttachments(note.content, rewriteUrl)
   if (!entries.length) {
     downloadTextFile(`${name}.md`, markdownDocument(note), 'text/markdown; charset=utf-8')
     return 0
@@ -84,7 +87,7 @@ interface ExportedAttachment {
   data: Uint8Array
 }
 
-async function collectAttachments(content: string): Promise<ExportedAttachment[]> {
+async function collectAttachments(content: string, rewriteUrl?: UrlRewriter): Promise<ExportedAttachment[]> {
   const ids = extractAttachmentIds(content)
   if (!ids.length)
     return []
@@ -93,7 +96,8 @@ async function collectAttachments(content: string): Promise<ExportedAttachment[]
   const collected: ExportedAttachment[] = []
   for (const id of ids) {
     try {
-      const response = await fetch(`/api/files/${id}`, { credentials: 'same-origin' })
+      const href = rewriteUrl ? rewriteUrl(`/api/files/${id}`) : `/api/files/${id}`
+      const response = await fetch(href, { credentials: 'same-origin' })
       if (!response.ok)
         continue
       const blob = await response.blob()
@@ -141,6 +145,9 @@ function encodeAssetName(name: string): string {
 
 export type NoteExportFormat = 'md' | 'html' | 'pdf'
 
+/** 把 `/api/files/<id>` 改写成带凭证的地址（分享页需要 share/k 参数）。 */
+export type UrlRewriter = (url: string) => string
+
 let exportInFlight = false
 
 /** 统一的导出入口：去重、进行中提示与失败提示都在这里，调用方只需传入格式。 */
@@ -148,6 +155,7 @@ export async function exportNote(
   format: NoteExportFormat,
   note: { title: string; content: string },
   locale: string,
+  rewriteUrl?: UrlRewriter,
 ): Promise<void> {
   if (exportInFlight) return
   exportInFlight = true
@@ -159,13 +167,13 @@ export async function exportNote(
   }, EXPORT_PENDING_DELAY_MS)
   try {
     if (format === 'html') {
-      await exportNoteAsHtml(note, locale)
+      await exportNoteAsHtml(note, locale, rewriteUrl)
     }
     else if (format === 'pdf') {
-      await exportNoteAsPdf(note, locale)
+      await exportNoteAsPdf(note, locale, rewriteUrl)
     }
     else {
-      const images = await exportNoteAsMarkdown(note)
+      const images = await exportNoteAsMarkdown(note, rewriteUrl)
       if (images)
         toast({ title: t('workspace.export_markdown_bundle', { value0: images }) })
     }
@@ -184,20 +192,28 @@ export async function exportNote(
   }
 }
 
-export async function exportNoteAsHtml(note: { title: string; content: string }, language: string): Promise<void> {
-  const [body, css] = await Promise.all([exportBody(note.content), localKatexCss()])
+export async function exportNoteAsHtml(
+  note: { title: string; content: string },
+  language: string,
+  rewriteUrl?: UrlRewriter,
+): Promise<void> {
+  const [body, css] = await Promise.all([exportBody(note.content, rewriteUrl), localKatexCss()])
   downloadTextFile(`${safeFileName(note.title) || 'note'}.html`, htmlDocument(note.title, body, language, css), 'text/html;charset=utf-8')
 }
 
-export async function exportNoteAsPdf(note: { title: string; content: string }, language: string): Promise<void> {
-  const [body, css] = await Promise.all([exportBody(note.content), localKatexCss()])
+export async function exportNoteAsPdf(
+  note: { title: string; content: string },
+  language: string,
+  rewriteUrl?: UrlRewriter,
+): Promise<void> {
+  const [body, css] = await Promise.all([exportBody(note.content, rewriteUrl), localKatexCss()])
   const html = htmlDocument(note.title, body, language, css)
   await printHtml(html)
 }
 
-async function exportBody(content: string): Promise<string> {
+async function exportBody(content: string, rewriteUrl?: UrlRewriter): Promise<string> {
   const rendered = renderMarkdown(content)
-  const inlined = await inlinePrivateImages(rendered.html)
+  const inlined = await inlinePrivateImages(rendered.html, rewriteUrl)
   return prepareExportDom(inlined)
 }
 
@@ -333,13 +349,14 @@ async function waitForPrintReady(iframe: HTMLIFrameElement): Promise<void> {
   })
 }
 
-async function inlinePrivateImages(html: string): Promise<string> {
+async function inlinePrivateImages(html: string, rewriteUrl?: UrlRewriter): Promise<string> {
   const doc = new DOMParser().parseFromString(html, 'text/html')
   const images = [...doc.querySelectorAll<HTMLImageElement>('img')]
     .filter((image) => /(?:^|[/:])api\/files\//.test(image.getAttribute('src') ?? ''))
   await Promise.all(images.map(async (image) => {
     try {
-      const response = await fetch(image.getAttribute('src')!, { credentials: 'same-origin' })
+      const src = image.getAttribute('src')!
+      const response = await fetch(rewriteUrl ? rewriteUrl(src) : src, { credentials: 'same-origin' })
       if (!response.ok)
         return
       const dataUrl = await blobToDataUrl(await response.blob())

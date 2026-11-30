@@ -52,6 +52,9 @@ describe('数据库初始化', () => {
     expect(tableColumns(sqlite, 'note_ai_settings')).toContain('summary_enabled')
     expect(tableColumns(sqlite, 'note_ai_settings')).toContain('ai_enabled')
     expect(tableColumns(sqlite, 'note_ai_settings')).toContain('ai_search_enabled')
+    // 文件夹默认设置：每列可空表示「不指定」。
+    expect(tableColumns(sqlite, 'folder_note_settings')).toContain('ai_enabled')
+    expect(tableColumns(sqlite, 'folder_note_settings')).toContain('summary_enabled')
   })
 
   it('既有库第二次启动不会再跑迁移', async () => {

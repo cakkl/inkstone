@@ -48,8 +48,10 @@ import {
   organizeMcpNote,
   restoreMcpNote,
   trashMcpNote,
+  updateMcpNoteSettings,
   type McpWriteContext,
 } from './writes'
+import { parseNoteSettingsPatch } from '../summary/note-settings'
 
 export interface McpAuthProps {
   userId: string
@@ -71,7 +73,9 @@ Find and cite notes: Note IDs identify notes; titles can repeat. A private note 
 
 Work with content: Markdown is the source of truth. Use get_note_context for links, get_note_properties for typed front matter, and the version tools for history. Before editing or organizing, identify the exact note and read its current revision; use the required expected_rev or expected_updated_at for guarded writes. Prefer exact replace or section edits over replace_all. Preview tag renames or deletions and folder removal before applying them. Use a new operation_id for each distinct write; reuse it only to retry the identical request. If a revision conflicts, reread before deciding what to change.
 
-Respect access: Reads require notes:read; most writes require notes:write; moving a note to trash requires separately granted notes:trash and is reversible. A /s/<slug> URL is a public share, possibly password protected or expiring. Use get_note_share to inspect a share, and create or change public sharing only when the user explicitly asks. Read attachments in chunks; uploads have storage, quota, and rate limits. Backup tools can run existing targets but cannot reveal or change credentials. Permanent purge and account or authentication management are not exposed.`
+Respect access: Reads require notes:read; most writes require notes:write; moving a note to trash requires separately granted notes:trash and is reversible. A /s/<slug> URL is a public share, possibly password protected or expiring. Use get_note_share to inspect a share, and create or change public sharing only when the user explicitly asks. Read attachments in chunks; uploads have storage, quota, and rate limits. Backup tools can run existing targets but cannot reveal or change credentials. Permanent purge and account or authentication management are not exposed.
+
+Per-note AI settings: use update_note_settings (requires expected_rev) to stop a note from using AI. Disabling AI deletes that note's AI summaries, drafts, versions, and search vectors; disabling the summary panel removes the summary entirely. Both are irreversible, so confirm with the user before turning them off.`
 
 const generalOutputSchema = z.object({ data: z.record(z.string(), z.unknown()) })
 
@@ -303,13 +307,23 @@ export function createInkstoneMcpServer(options: InkstoneMcpServerOptions): McpS
     'create_note',
     {
       title: 'Create note',
-      description: 'Create a private Markdown note. Requires notes:write and an operation_id for safe retry.',
+      description: 'Create a private Markdown note. Requires notes:write and an operation_id for safe retry. Note settings are optional; omitted fields follow the folder default, then the user setting.',
       inputSchema: z.object({
         operation_id: operationId,
         note_id: noteId.optional(),
         title: z.string().max(512).optional(),
         content: z.string().max(2_100_000).default(''),
         folder_id: noteId.nullable().optional(),
+        summary_enabled: z.boolean().nullable().optional()
+          .describe('Show the summary panel for this note. Omit to follow the user setting.'),
+        auto_mode: z.enum(['inherit', 'enabled', 'disabled']).optional()
+          .describe('Whether AI summaries are allowed for this note. Omit to follow the user setting.'),
+        auto_generate: z.boolean().nullable().optional()
+          .describe('Nightly auto-summary for this note. Omit to follow the user setting.'),
+        ai_enabled: z.boolean().optional()
+          .describe('Master AI switch for this note: off stops both summaries and semantic indexing.'),
+        ai_search_enabled: z.boolean().optional()
+          .describe('Include this note in semantic search. Omit to keep the default (enabled).'),
       }),
       outputSchema: generalOutputSchema,
       annotations: writeAnnotations(true),
@@ -321,6 +335,13 @@ export function createInkstoneMcpServer(options: InkstoneMcpServerOptions): McpS
         title: input.title,
         content: input.content,
         folderId: input.folder_id,
+        noteSettings: {
+          summaryEnabled: input.summary_enabled,
+          aiMode: input.auto_mode,
+          autoGenerate: input.auto_generate,
+          aiEnabled: input.ai_enabled,
+          aiSearchEnabled: input.ai_search_enabled,
+        },
       }),
       options.origin,
     )),
@@ -357,6 +378,46 @@ export function createInkstoneMcpServer(options: InkstoneMcpServerOptions): McpS
       }),
       options.origin,
     )),
+  )
+
+  if (canWrite) server.registerTool(
+    'update_note_settings',
+    {
+      title: 'Update note settings',
+      description: 'Change per-note AI settings. Requires current expected_rev. Turning AI off also deletes AI summaries, drafts, versions, and search vectors for this note; disabling the summary panel removes the summary entirely.',
+      inputSchema: z.object({
+        operation_id: operationId,
+        note_id: noteId,
+        expected_rev: expectedRev,
+        summary_enabled: z.boolean().nullable().optional()
+          .describe('Show the summary panel for this note. null means follow the user setting.'),
+        auto_mode: z.enum(['inherit', 'enabled', 'disabled']).optional()
+          .describe('Whether AI summaries are allowed for this note.'),
+        auto_generate: z.boolean().nullable().optional()
+          .describe('Nightly auto-summary for this note. null means follow the user setting.'),
+        ai_enabled: z.boolean().optional()
+          .describe('Master AI switch for this note: off stops both summaries and semantic indexing.'),
+        ai_search_enabled: z.boolean().optional()
+          .describe('Include this note in semantic search.'),
+      }),
+      outputSchema: generalOutputSchema,
+      annotations: writeAnnotations(true),
+    },
+    async (input, ctx) => writeTool(ctx, options, MCP_SCOPES.write, async () => {
+      const patch = parseNoteSettingsPatch({
+        summaryEnabled: input.summary_enabled,
+        aiMode: input.auto_mode,
+        autoGenerate: input.auto_generate,
+        aiEnabled: input.ai_enabled,
+        aiSearchEnabled: input.ai_search_enabled,
+      })
+      return structuredData(await updateMcpNoteSettings(writes, {
+        operationId: input.operation_id,
+        noteId: input.note_id,
+        expectedRev: input.expected_rev,
+        patch,
+      }))
+    }),
   )
 
   if (canWrite) server.registerTool(

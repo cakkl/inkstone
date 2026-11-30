@@ -12,6 +12,7 @@ import { useSession } from '../../store/session';
 import { createContextualNote, useFolderTree, useNavigationCounts, useNotes, type FolderNode } from '../../store/notes';
 import { folderDescendantIds, folderPath, folderPathLabel, openFolderView } from '../../lib/folders';
 import { FolderAppearance, FolderPicker } from '../folders/FolderPicker';
+import { FolderNoteSettings } from '../folders/FolderNoteSettings';
 import { TagAppearance } from '../tags/TagAppearance';
 import { createTag, deleteTag, renameTag, setTagColor } from '../tags/tagMutations';
 import { t, useLocale } from "../../lib/i18n";
@@ -266,6 +267,7 @@ export function FolderSection({ mobile = false }: { mobile?: boolean }) {
     const [renamingId, setRenamingId] = useState<string | null>(null);
     const [movingId, setMovingId] = useState<string | null>(null);
     const [appearanceId, setAppearanceId] = useState<string | null>(null);
+    const [noteSettingsId, setNoteSettingsId] = useState<string | null>(null);
     const [rootDropping, setRootDropping] = useDropState(false);
     useEffect(() => () => window.clearTimeout(createdTimerRef.current), []);
     const create = (parentId: string | null) => {
@@ -326,6 +328,7 @@ export function FolderSection({ mobile = false }: { mobile?: boolean }) {
     };
     const movingFolder = movingId ? folders.find((folder) => folder.id === movingId) ?? null : null;
     const appearanceFolder = appearanceId ? folders.find((folder) => folder.id === appearanceId) ?? null : null;
+    const noteSettingsFolder = noteSettingsId ? folders.find((folder) => folder.id === noteSettingsId) ?? null : null;
     const excludedMoveTargets = useMemo(() => {
         if (!movingId)
             return undefined;
@@ -385,7 +388,7 @@ export function FolderSection({ mobile = false }: { mobile?: boolean }) {
       {tree.length === 0 ? (<button type="button" disabled={creating} onClick={() => void create(null)} className="mt-0.5 flex h-10 w-full items-center gap-2 rounded-[var(--r-md)] px-2 text-[12px] text-[var(--text-quaternary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)] disabled:pointer-events-none disabled:opacity-45 md:h-[30px]">
           <FolderPlus size={13}/>{t("sidebar.create_first_folder")}</button>) : null}
         <div role="tree" aria-label={t("navigation.folder")} className="mt-0.5 space-y-px">
-          {tree.map((node, index) => (<FolderRow key={node.id} node={node} notesByFolder={notesByFolder} mobile={mobile} canOpenToSide={canOpenToSide} siblings={tree} index={index} parentNode={null} parentSiblings={[]} onCreateChild={create} onMove={move} onChooseParent={setMovingId} onEditAppearance={setAppearanceId} createdFolderId={createdFolderId} renamingId={renamingId} onStartRename={setRenamingId} onFinishRename={() => setRenamingId(null)}/>))}
+          {tree.map((node, index) => (<FolderRow key={node.id} node={node} notesByFolder={notesByFolder} mobile={mobile} canOpenToSide={canOpenToSide} siblings={tree} index={index} parentNode={null} parentSiblings={[]} onCreateChild={create} onMove={move} onChooseParent={setMovingId} onEditAppearance={setAppearanceId} onEditNoteSettings={setNoteSettingsId} createdFolderId={createdFolderId} renamingId={renamingId} onStartRename={setRenamingId} onFinishRename={() => setRenamingId(null)}/>))}
           {notesByFolder.get(null)?.map((note) => <ExplorerNote key={note.id} note={note} depth={0} canOpenToSide={canOpenToSide}/>)}
         </div>
       </section>
@@ -397,9 +400,10 @@ export function FolderSection({ mobile = false }: { mobile?: boolean }) {
             if (appearanceId)
                 patchFolder(appearanceId, patch);
         }} onClose={() => setAppearanceId(null)}/>
+      <FolderNoteSettings open={Boolean(noteSettingsFolder)} folder={noteSettingsFolder} onClose={() => setNoteSettingsId(null)}/>
     </>);
 }
-function FolderRow({ node, notesByFolder, mobile, canOpenToSide, siblings, index, parentNode, parentSiblings, onCreateChild, onMove, onChooseParent, onEditAppearance, createdFolderId, renamingId, onStartRename, onFinishRename, }: {
+function FolderRow({ node, notesByFolder, mobile, canOpenToSide, siblings, index, parentNode, parentSiblings, onCreateChild, onMove, onChooseParent, onEditAppearance, onEditNoteSettings, createdFolderId, renamingId, onStartRename, onFinishRename, }: {
     node: FolderNode;
     notesByFolder: Map<string | null, NoteSummary[]>;
     mobile: boolean;
@@ -412,6 +416,7 @@ function FolderRow({ node, notesByFolder, mobile, canOpenToSide, siblings, index
     onMove: (id: string, parentId: string | null, beforeId: string | null) => boolean;
     onChooseParent: (id: string) => void;
     onEditAppearance: (id: string) => void;
+    onEditNoteSettings: (id: string) => void;
     createdFolderId: string | null;
     renamingId: string | null;
     onStartRename: (id: string) => void;
@@ -517,6 +522,7 @@ function FolderRow({ node, notesByFolder, mobile, canOpenToSide, siblings, index
         } },
         { id: 'new-child', label: t("sidebar.new_subfolder"), icon: <FolderPlus size={13}/>, disabled: !canCreateChild, onSelect: () => onCreateChild(node.id) },
         { id: 'appearance', label: t("folders.appearance"), icon: <Palette size={13}/>, onSelect: () => onEditAppearance(node.id) },
+        { id: 'note-settings', label: t("folders.note_defaults"), icon: <Settings size={13}/>, onSelect: () => onEditNoteSettings(node.id) },
         { id: 'move-to', label: t("folders.move_to"), icon: <FolderInput size={13}/>, separatorBefore: true, onSelect: () => onChooseParent(node.id) },
         { id: 'move-earlier', label: t("sidebar.move_earlier"), icon: <ArrowUp size={13}/>, disabled: index === 0, onSelect: moveEarlier },
         { id: 'move-later', label: t("sidebar.move_later"), icon: <ArrowDown size={13}/>, disabled: index === siblings.length - 1, onSelect: moveLater },
@@ -635,7 +641,7 @@ function FolderRow({ node, notesByFolder, mobile, canOpenToSide, siblings, index
 
       {childrenMounted && (<div role="group" aria-hidden={!childrenVisible} inert={!childrenVisible} className={cn('folder-children-grid', childrenVisible && 'is-expanded')}>
           <div className="min-h-0 space-y-px overflow-hidden">
-            {node.children.map((child, childIndex) => (<FolderRow key={child.id} node={child} notesByFolder={notesByFolder} mobile={mobile} canOpenToSide={canOpenToSide} siblings={node.children} index={childIndex} parentNode={node} parentSiblings={siblings} onCreateChild={onCreateChild} onMove={onMove} onChooseParent={onChooseParent} onEditAppearance={onEditAppearance} createdFolderId={createdFolderId} renamingId={renamingId} onStartRename={onStartRename} onFinishRename={onFinishRename}/>))}
+            {node.children.map((child, childIndex) => (<FolderRow key={child.id} node={child} notesByFolder={notesByFolder} mobile={mobile} canOpenToSide={canOpenToSide} siblings={node.children} index={childIndex} parentNode={node} parentSiblings={siblings} onCreateChild={onCreateChild} onMove={onMove} onChooseParent={onChooseParent} onEditAppearance={onEditAppearance} onEditNoteSettings={onEditNoteSettings} createdFolderId={createdFolderId} renamingId={renamingId} onStartRename={onStartRename} onFinishRename={onFinishRename}/>))}
             {notesByFolder.get(node.id)?.map((note) => <ExplorerNote key={note.id} note={note} depth={node.depth + 1} canOpenToSide={canOpenToSide}/>)}
           </div>
         </div>)}

@@ -349,6 +349,20 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
   )`,
   `CREATE INDEX IF NOT EXISTS idx_fts_index_queue_due
      ON fts_index_queue(user_id, created_at, note_id)`,
+
+  // 文件夹级笔记默认设置：每列都可空，NULL 表示「本文件夹不指定」，新建笔记时不写入。
+  `CREATE TABLE IF NOT EXISTS folder_note_settings (
+    folder_id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    summary_enabled INTEGER,
+    auto_mode TEXT,
+    auto_generate INTEGER,
+    ai_enabled INTEGER,
+    ai_search_enabled INTEGER,
+    updated_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_folder_note_settings_user
+     ON folder_note_settings(user_id, folder_id)`,
 ]
 
 interface SchemaMigration {
@@ -738,6 +752,7 @@ const REQUIRED_COLUMNS: Readonly<Record<string, readonly string[]>> = {
   note_summary_versions: ['id', 'note_id', 'user_id', 'summary_text', 'summary_origin', 'summary_language', 'source_hash', 'operation', 'created_at'],
   note_summary_queue: ['note_id', 'user_id', 'source_hash', 'status', 'available_at', 'attempts', 'lease_until', 'last_error', 'created_at', 'updated_at'],
   note_ai_settings: ['note_id', 'user_id', 'auto_mode', 'updated_at', 'summary_enabled', 'auto_generate', 'ai_enabled', 'ai_search_enabled'],
+  folder_note_settings: ['folder_id', 'user_id', 'summary_enabled', 'auto_mode', 'auto_generate', 'ai_enabled', 'ai_search_enabled', 'updated_at'],
 } as const
 
 const REQUIRED_TABLES = [
@@ -776,6 +791,7 @@ const REQUIRED_TABLES = [
   'note_summary_versions',
   'note_summary_queue',
   'note_ai_settings',
+  'folder_note_settings',
 ] as const
 
 const REQUIRED_INDEXES = [
@@ -826,6 +842,7 @@ const REQUIRED_INDEXES = [
   'idx_note_summary_drafts_user',
   'idx_note_summary_versions_note',
   'idx_note_summary_queue_due',
+  'idx_folder_note_settings_user',
 ] as const
 
 

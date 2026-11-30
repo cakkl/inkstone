@@ -1,7 +1,7 @@
 import { clear as clearStore, createStore, del, get, getMany, set, setMany, update } from 'idb-keyval'
 import * as idbKeyval from 'idb-keyval'
 import type { UseStore } from 'idb-keyval'
-import type { Folder, Note, NoteSummary, PublicUser, SessionInfo, SiteInfo, SyncLink, Tag } from '@shared/types'
+import type { Folder, FolderNoteSettings, Note, NoteSummary, PublicUser, SessionInfo, SiteInfo, SyncLink, Tag } from '@shared/types'
 import { CLIENT_DATABASE_NAME } from './runtime'
 
 const optionalIdbExport = (name: string): unknown => Object.prototype.hasOwnProperty.call(idbKeyval, name)
@@ -85,6 +85,7 @@ export interface FolderOutboxItem {
     beforeId?: string | null
     icon?: string | null
     color?: string | null
+    noteSettings?: Partial<FolderNoteSettings>
   }
 }
 

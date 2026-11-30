@@ -32,15 +32,16 @@ describe('按 scope 条件注册工具', () => {
 
   it('写入 scope 解锁写入工具但不含回收站', () => {
     const names = toolNames([MCP_SCOPES.read, MCP_SCOPES.write])
-    expect(names).toHaveLength(38)
+    expect(names).toHaveLength(39)
     expect(names).toContain('edit_note')
     expect(names).toContain('create_note')
+    expect(names).toContain('update_note_settings')
     expect(names).not.toContain('trash_note')
   })
 
   it('回收站 scope 解锁 trash_note', () => {
     const names = toolNames([MCP_SCOPES.read, MCP_SCOPES.write, MCP_SCOPES.trash])
-    expect(names).toHaveLength(39)
+    expect(names).toHaveLength(40)
     expect(names).toContain('trash_note')
   })
 })

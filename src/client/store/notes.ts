@@ -4,7 +4,7 @@ import { useMemo } from 'react';
 import { countText, deriveExcerpt, extractTags, normalizeLinkKey, sortTagNames } from '@shared/markdown-utils';
 import { duplicateNoteTitle } from '@shared/text-utils';
 import { LIMITS } from '@shared/constants';
-import type { AppLocale, Folder, Note, NoteSummary, SortKey, SortOrder, SyncDeletion, SyncLink, SyncResponse, Tag, ViewKind, } from '@shared/types';
+import type { AppLocale, Folder, FolderNoteSettings, Note, NoteSummary, SortKey, SortOrder, SyncDeletion, SyncLink, SyncResponse, Tag, ViewKind, } from '@shared/types';
 import { api, ApiError, CLIENT_ID } from '../lib/api';
 import { localDb, publishBroadcast, SHELL_VERSION, type BroadcastPayload, type FolderOutboxItem, type NotePatchOutboxItem, type OutboxItem } from '../lib/db';
 import { folderDescendantIds } from '../lib/folders';
@@ -71,6 +71,7 @@ interface NotesState {
         beforeId?: string | null;
         icon?: string | null;
         color?: string | null;
+        noteSettings?: Partial<FolderNoteSettings>;
     }) => boolean;
     deleteFolder: (id: string) => boolean;
     refreshFolders: () => Promise<void>;
@@ -1627,6 +1628,7 @@ type FolderMutationPatch = {
     beforeId?: string | null;
     icon?: string | null;
     color?: string | null;
+    noteSettings?: Partial<FolderNoteSettings>;
 };
 function applyOptimisticFolderPatch(folders: Folder[], id: string, patch: FolderMutationPatch): Folder[] {
     const current = folders.find((folder) => folder.id === id);
@@ -1640,10 +1642,38 @@ function applyOptimisticFolderPatch(folders: Folder[], id: string, patch: Folder
         ...(patch.icon !== undefined ? { icon: patch.icon } : {}),
         ...(patch.color !== undefined ? { color: patch.color } : {}),
         ...(patch.parentId !== undefined ? { parentId } : {}),
+        ...(patch.noteSettings !== undefined
+            ? { noteSettings: mergeFolderNoteSettings(current.noteSettings ?? null, patch.noteSettings) }
+            : {}),
         ...(shouldPlace ? { position: insertionPositionForFolders(folders, id, parentId, patch.beforeId ?? null) } : {}),
         updatedAt: Math.max(Date.now(), current.updatedAt + 1),
     };
     return folders.map((folder) => folder.id === id ? updated : folder);
+}
+/** 乐观合并：`undefined` 不变，`null` 清空；全部清空后不再保留设置对象。 */
+function mergeFolderNoteSettings(
+    current: FolderNoteSettings | null,
+    patch: Partial<FolderNoteSettings> | undefined,
+): FolderNoteSettings | null {
+    if (!patch)
+        return current;
+    const base: FolderNoteSettings = current ?? {
+        summaryEnabled: null,
+        aiMode: null,
+        autoGenerate: null,
+        aiEnabled: null,
+        aiSearchEnabled: null,
+    };
+    const next: FolderNoteSettings = {
+        summaryEnabled: patch.summaryEnabled === undefined ? base.summaryEnabled : patch.summaryEnabled,
+        aiMode: patch.aiMode === undefined ? base.aiMode : patch.aiMode,
+        autoGenerate: patch.autoGenerate === undefined ? base.autoGenerate : patch.autoGenerate,
+        aiEnabled: patch.aiEnabled === undefined ? base.aiEnabled : patch.aiEnabled,
+        aiSearchEnabled: patch.aiSearchEnabled === undefined ? base.aiSearchEnabled : patch.aiSearchEnabled,
+    };
+    const empty = next.summaryEnabled === null && next.aiMode === null && next.autoGenerate === null
+        && next.aiEnabled === null && next.aiSearchEnabled === null;
+    return empty ? null : next;
 }
 function insertionPositionForFolders(folders: Folder[], id: string, parentId: string | null, beforeId: string | null): number {
     const siblings = folders
@@ -3058,7 +3088,18 @@ function folderEqual(a: Folder, b: Folder): boolean {
         a.position === b.position &&
         a.createdAt === b.createdAt &&
         a.updatedAt === b.updatedAt &&
-        a.noteCount === b.noteCount);
+        a.noteCount === b.noteCount &&
+        folderNoteSettingsEqual(a.noteSettings ?? null, b.noteSettings ?? null));
+}
+/** 设置也算相等性的一部分：漏了它，同步会被判「无变化」，旧对象一直留着。 */
+function folderNoteSettingsEqual(a: FolderNoteSettings | null, b: FolderNoteSettings | null): boolean {
+    if (!a || !b)
+        return a === b;
+    return a.summaryEnabled === b.summaryEnabled &&
+        a.aiMode === b.aiMode &&
+        a.autoGenerate === b.autoGenerate &&
+        a.aiEnabled === b.aiEnabled &&
+        a.aiSearchEnabled === b.aiSearchEnabled;
 }
 function normalizeFolder(folder: Folder): Folder {
     return folder.color === undefined ? { ...folder, color: null } : folder;

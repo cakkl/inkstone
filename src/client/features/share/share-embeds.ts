@@ -250,6 +250,11 @@ export function applyShareFileAccess(root: ParentNode, slug: string, key?: strin
   }
 }
 
+/** 单个 URL 改写；非本站附件地址原样返回，导出逻辑可直接复用。 */
+export function rewriteShareFileUrl(raw: string, slug: string, key?: string): string {
+  return withShareAccess(raw, slug, key) ?? raw
+}
+
 function withShareAccess(raw: string | null, slug: string, key?: string): string | null {
   if (!raw) return null
   try {

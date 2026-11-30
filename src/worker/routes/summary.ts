@@ -4,7 +4,6 @@ import { countSummaryCharacters } from '@shared/markdown-utils'
 import type { AiNoteSummaryResponse } from '@shared/types'
 import type { AppBindings } from '../env'
 import { ApiError } from '../lib/errors'
-import { purgeNoteAiIndex } from '../mcp/ai-search'
 import { JSON_BODY_LIMITS, readJson } from '../lib/request'
 import { requireAuth } from '../middleware/auth'
 import {
@@ -16,9 +15,9 @@ import {
   type SummaryRow,
 } from '../summary/service'
 import { acceptDraft, deleteDraft, listVersions, loadDraft, restoreVersion } from '../summary/drafts'
-import { resolveSummaryPolicy, setNoteFlags } from '../summary/policy'
-import { purgeAiSummary, purgeNoteSummary } from '../summary/purge'
-import { dropQueuedSummary, enqueueSummary, hasQueuedSummary } from '../summary/queue'
+import { resolveSummaryPolicy } from '../summary/policy'
+import { applyNoteAiSettings, parseNoteSettingsPatch } from '../summary/note-settings'
+import { dropQueuedSummary, hasQueuedSummary } from '../summary/queue'
 import { notifySummaryChanged } from '../summary/sync-rows'
 import { createWorkersAiProvider } from '../summary/workers-ai'
 import { readUsage, remainingNeurons } from '../summary/usage'
@@ -98,69 +97,15 @@ summaryRoutes.get('/:id/summary', async (c) => {
 summaryRoutes.put('/:id/summary/settings', async (c) => {
   const userId = c.get('userId')
   const note = await loadNoteForSummary(c.env.DB, userId, c.req.param('id'))
-  const body = await readJson<{
-    summaryEnabled?: boolean | null
-    aiMode?: string
-    autoGenerate?: boolean | null
-    aiEnabled?: boolean
-    aiSearchEnabled?: boolean
-  }>(c, JSON_BODY_LIMITS.small)
-
-  if (body.aiMode !== undefined && body.aiMode !== 'inherit' && body.aiMode !== 'enabled' && body.aiMode !== 'disabled') {
-    throw ApiError.badRequest('aiMode must be inherit, enabled or disabled')
-  }
-  if (body.summaryEnabled !== undefined && body.summaryEnabled !== null && typeof body.summaryEnabled !== 'boolean') {
-    throw ApiError.badRequest('summaryEnabled must be a boolean or null')
-  }
-  if (body.autoGenerate !== undefined && body.autoGenerate !== null && typeof body.autoGenerate !== 'boolean') {
-    throw ApiError.badRequest('autoGenerate must be a boolean or null')
-  }
-  if (body.aiEnabled !== undefined && typeof body.aiEnabled !== 'boolean') {
-    throw ApiError.badRequest('aiEnabled must be a boolean')
-  }
-  if (body.aiSearchEnabled !== undefined && typeof body.aiSearchEnabled !== 'boolean') {
-    throw ApiError.badRequest('aiSearchEnabled must be a boolean')
-  }
-
-  const row = await loadSummary(c.env.DB, userId, note.id)
-  await setNoteFlags(c.env.DB, userId, note.id, {
-    ...(body.summaryEnabled !== undefined ? { summaryEnabled: body.summaryEnabled } : {}),
-    ...(body.aiMode !== undefined ? { aiMode: body.aiMode as 'inherit' | 'enabled' | 'disabled' } : {}),
-    ...(body.autoGenerate !== undefined ? { autoGenerate: body.autoGenerate } : {}),
-    ...(body.aiEnabled !== undefined ? { aiEnabled: body.aiEnabled } : {}),
-    ...(body.aiSearchEnabled !== undefined ? { aiSearchEnabled: body.aiSearchEnabled } : {}),
+  const body = await readJson<Record<string, unknown>>(c, JSON_BODY_LIMITS.small)
+  // 校验与副作用都在 applyNoteAiSettings 里，MCP 工具走同一个入口。
+  await applyNoteAiSettings({
+    db: c.env.DB,
+    userId,
+    note,
+    settingsRaw: c.get('user').settingsRaw,
+    patch: parseNoteSettingsPatch(body),
   })
-
-  // 关闭摘要 = 这篇彻底不要了：内容、草稿、历史、任务全部删除。
-  if (body.summaryEnabled === false) {
-    await purgeNoteSummary(c.env.DB, userId, note.id)
-  } else if (body.aiMode === 'disabled' || body.aiEnabled === false) {
-    // 关闭 AI = 只删 AI 生成的；手写摘要与历史保留。
-    await purgeAiSummary(c.env.DB, userId, note.id)
-  }
-  if (body.aiEnabled === false || body.aiSearchEnabled === false) {
-    await purgeNoteAiIndex(c.env.DB, userId, note.id)
-  }
-  if (body.autoGenerate === false) await dropQueuedSummary(c.env.DB, userId, note.id).catch(() => undefined)
-  else if (body.autoGenerate === true) {
-    // 刚打开自动生成就排一次：面板才能如实显示「已排入今晚」。字数不够时不动。
-    const enabled = await resolveSummaryPolicy({
-      db: c.env.DB,
-      userId,
-      noteId: note.id,
-      settingsRaw: c.get('user').settingsRaw,
-      hasSummary: Boolean(row),
-    })
-    if (enabled.autoEligible && countSummaryCharacters(note.content) >= LIMITS.aiSummaryMinChars) {
-      await enqueueSummary(c.env.DB, {
-        userId,
-        noteId: note.id,
-        sourceHash: await summarySourceHash(note.title, note.content),
-        settingsRaw: c.get('user').settingsRaw,
-        hasSummary: Boolean(row),
-      })
-    }
-  }
 
   const nextRow = await loadSummary(c.env.DB, userId, note.id)
   return c.json(await summaryResponse(c.env.DB, userId, note, nextRow, c.get('user').settingsRaw))

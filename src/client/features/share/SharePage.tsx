@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { KeyRound, Lock, Moon, Sparkles, Sun } from 'lucide-react';
+import { KeyRound, Lock, Moon, Sparkles, Sun, Download, FileCode, FileDown, FileText } from 'lucide-react';
 import { LIMITS } from '@shared/constants';
 import type { PublicNote, ShareLink } from '@shared/types';
 import { api, ApiError } from '../../lib/api';
@@ -13,7 +13,9 @@ import { LoadingBlock } from '../../components/feedback';
 import { Tooltip } from '../../components/overlay';
 import { useUi } from '../../store/ui';
 import { moveMarkdownTabFocus, selectMarkdownTab } from '../preview/markdown-tabs';
-import { applyShareFileAccess, applyShareLinks, createShareEmbedResolver, type ShareEmbedResolver } from './share-embeds';
+import { applyShareFileAccess, applyShareLinks, createShareEmbedResolver, rewriteShareFileUrl, type ShareEmbedResolver } from './share-embeds';
+import { exportNote } from '../../lib/export-note';
+import { Menu, type MenuItem } from '../../components/overlay';
 import { t, useLocale } from "../../lib/i18n";
 
 export function SharePage({ slug }: {
@@ -25,6 +27,8 @@ export function SharePage({ slug }: {
     const [password, setPassword] = useState('');
     const [error, setError] = useState<string | null>(null);
     const [loading, setLoading] = useState(true);
+    const [exportOpen, setExportOpen] = useState(false);
+    const exportAnchorRef = useRef<HTMLButtonElement>(null);
     const [dark, setDark] = useState(() => document.documentElement.dataset.theme === 'dark');
     const toast = useUi((s) => s.toast);
     const hostRef = useRef<HTMLDivElement>(null);
@@ -223,6 +227,19 @@ export function SharePage({ slug }: {
         document.documentElement.dataset.theme = next ? 'dark' : 'light';
     };
     const stats = note ? countText(note.content) : null;
+    /** 分享页能看到的正文与附件本来就是公开的，导出只是操作便利。 */
+    const exportItems: MenuItem[] = note ? [
+        { id: 'md', label: t("workspace.export_markdown"), icon: <FileText size={13}/>, onSelect: () => void runExport('md') },
+        { id: 'html', label: t("workspace.export_html"), icon: <FileCode size={13}/>, onSelect: () => void runExport('html') },
+        { id: 'pdf', label: t("workspace.export_pdf"), icon: <FileDown size={13}/>, onSelect: () => void runExport('pdf') },
+    ] : [];
+    const runExport = async (format: 'md' | 'html' | 'pdf') => {
+        setExportOpen(false);
+        if (!note)
+            return;
+        // 附件地址要带上分享凭证，否则 /api/files 会 401。
+        await exportNote(format, { title: note.title, content: note.content }, locale, (url) => rewriteShareFileUrl(url, note.share.slug));
+    };
     return (<div className="h-full overflow-y-auto overscroll-contain bg-[var(--bg-base)]">
       <header className="sticky top-0 z-10 border-b border-[var(--border-subtle)] bg-[var(--bg-base)]/85 pt-[env(safe-area-inset-top)] backdrop-blur">
         <div className="mx-auto flex h-12 max-w-[860px] items-center gap-3 px-4 md:px-5">
@@ -233,6 +250,11 @@ export function SharePage({ slug }: {
             {note?.site.name ?? 'Inkstone'}
           </span>
           <span className="flex-1"/>
+          {note && (<Tooltip label={t("workspace.export")} side="left">
+              <button ref={exportAnchorRef} type="button" onClick={() => setExportOpen(true)} aria-label={t("workspace.export")} className="inline-flex size-9 items-center justify-center rounded-[var(--r-md)] text-[var(--text-tertiary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:size-7">
+                <Download size={14}/>
+              </button>
+            </Tooltip>)}
           <Tooltip label={t("share.switch_theme")} side="left">
             <button type="button" onClick={toggleTheme} aria-label={t("share.switch_theme")} className="inline-flex size-9 items-center justify-center rounded-[var(--r-md)] text-[var(--text-tertiary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:size-7">
               {dark ? <Sun size={14}/> : <Moon size={14}/>}
@@ -240,6 +262,7 @@ export function SharePage({ slug }: {
           </Tooltip>
         </div>
       </header>
+      <Menu anchor={exportAnchorRef} open={exportOpen} onClose={() => setExportOpen(false)} items={exportItems} align="end" width={200}/>
 
       <main className="mx-auto max-w-[860px] px-4 pb-[calc(64px+env(safe-area-inset-bottom))] md:px-5 md:pb-24">
         {loading && !needPassword ? (<div className="pt-24">
