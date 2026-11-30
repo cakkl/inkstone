@@ -4,7 +4,7 @@ import { useMemo } from 'react';
 import { countText, deriveExcerpt, extractTags, normalizeLinkKey, sortTagNames } from '@shared/markdown-utils';
 import { duplicateNoteTitle } from '@shared/text-utils';
 import { LIMITS } from '@shared/constants';
-import type { AppLocale, Folder, FolderNoteSettings, Note, NoteSummary, SortKey, SortOrder, SyncDeletion, SyncLink, SyncResponse, Tag, ViewKind, } from '@shared/types';
+import type { AppLocale, Folder, FolderNoteSettings, FolderNoteSettingsPatch, Note, NoteSummary, SortKey, SortOrder, SyncDeletion, SyncLink, SyncResponse, Tag, ViewKind, } from '@shared/types';
 import { api, ApiError, CLIENT_ID } from '../lib/api';
 import { localDb, publishBroadcast, SHELL_VERSION, type BroadcastPayload, type FolderOutboxItem, type NotePatchOutboxItem, type OutboxItem } from '../lib/db';
 import { folderDescendantIds } from '../lib/folders';
@@ -71,7 +71,7 @@ interface NotesState {
         beforeId?: string | null;
         icon?: string | null;
         color?: string | null;
-        noteSettings?: Partial<FolderNoteSettings>;
+        noteSettings?: FolderNoteSettingsPatch;
     }) => boolean;
     deleteFolder: (id: string) => boolean;
     refreshFolders: () => Promise<void>;
@@ -1628,7 +1628,7 @@ type FolderMutationPatch = {
     beforeId?: string | null;
     icon?: string | null;
     color?: string | null;
-    noteSettings?: Partial<FolderNoteSettings>;
+    noteSettings?: FolderNoteSettingsPatch;
 };
 function applyOptimisticFolderPatch(folders: Folder[], id: string, patch: FolderMutationPatch): Folder[] {
     const current = folders.find((folder) => folder.id === id);
@@ -1653,10 +1653,13 @@ function applyOptimisticFolderPatch(folders: Folder[], id: string, patch: Folder
 /** 乐观合并：`undefined` 不变，`null` 清空；全部清空后不再保留设置对象。 */
 function mergeFolderNoteSettings(
     current: FolderNoteSettings | null,
-    patch: Partial<FolderNoteSettings> | undefined,
+    patch: FolderNoteSettingsPatch | undefined,
 ): FolderNoteSettings | null {
     if (!patch)
         return current;
+    // followParent = true ⇒ 跟随父级，不要自己的行。
+    if (patch.followParent === true)
+        return null;
     const base: FolderNoteSettings = current ?? {
         summaryEnabled: null,
         aiMode: null,
@@ -1671,9 +1674,8 @@ function mergeFolderNoteSettings(
         aiEnabled: patch.aiEnabled === undefined ? base.aiEnabled : patch.aiEnabled,
         aiSearchEnabled: patch.aiSearchEnabled === undefined ? base.aiSearchEnabled : patch.aiSearchEnabled,
     };
-    const empty = next.summaryEnabled === null && next.aiMode === null && next.autoGenerate === null
-        && next.aiEnabled === null && next.aiSearchEnabled === null;
-    return empty ? null : next;
+    // 不跟随之后即便全空也要保留一行，否则会被当成「跟随」。
+    return next;
 }
 function insertionPositionForFolders(folders: Folder[], id: string, parentId: string | null, beforeId: string | null): number {
     const siblings = folders

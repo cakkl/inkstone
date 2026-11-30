@@ -12,7 +12,7 @@ import { isValidId, newId } from '../lib/id'
 import { broadcastUserCursor } from '../lib/notify'
 import { assertContentSize } from '../lib/request'
 import { enqueueNoteIndex } from './ai-search'
-import { insertNoteFlags, loadFolderNoteFlags, resolveNewNoteFlags } from '../summary/policy'
+import { insertNoteFlags, resolveFolderNoteSettings, resolveNewNoteFlags } from '../summary/policy'
 import { applyNoteAiSettings, type NoteSettingsPatch } from '../summary/note-settings'
 import { runIdempotent } from './operations'
 import { buildOutline } from './retrieval'
@@ -55,8 +55,8 @@ export async function createMcpNote(
       assertContentSize(content)
       const title = resolveTitle(input.title ?? deriveTitle(content))
       const folderId = await resolveFolderId(context.env.DB, context.userId, input.folderId ?? null)
-      // 设置来源：显式传入 > 文件夹默认 > 不写行（保持跟随用户）。
-      const folderSettings = folderId ? await loadFolderNoteFlags(context.env.DB, context.userId, folderId) : null
+      // 设置来源：显式传入 > 文件夹生效值（沿父级）> 不写行（保持跟随用户）。
+      const folderSettings = folderId ? await resolveFolderNoteSettings(context.env.DB, context.userId, folderId) : null
       const noteFlags = resolveNewNoteFlags(folderSettings, input.noteSettings)
       const now = Date.now()
       const excerpt = deriveExcerpt(content)

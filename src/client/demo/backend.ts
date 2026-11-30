@@ -36,6 +36,7 @@ import { createZip, readZip } from '@shared/zip'
 import { DEMO_CREDENTIALS } from '../lib/runtime'
 import {
   createDemoState,
+  effectiveFolderSettings,
   listFolders,
   listTags,
   newDemoId,
@@ -552,7 +553,11 @@ export function createDemoBackend(): DemoBackend {
       icon: body.icon === null || typeof body.icon === 'string' ? body.icon : current.icon,
       color: 'color' in body ? organizerColorOrNull(body.color) : current.color,
       noteSettings: 'noteSettings' in body
-        ? demoMergeFolderNoteSettings(current.noteSettings ?? null, body.noteSettings)
+        ? demoMergeFolderNoteSettings(
+            current.noteSettings ?? null,
+            body.noteSettings,
+            current.parentId ? effectiveFolderSettings(state, current.parentId) : null,
+          )
         : current.noteSettings,
       updatedAt: Date.now(),
     }
@@ -582,20 +587,25 @@ export function createDemoBackend(): DemoBackend {
       state.folders.set(updated.id, updated)
     }
     state.cursor++
-    return c.json(state.folders.get(updated.id)!)
+    return c.json(listFolders(state).find((folder) => folder.id === updated.id)!)
   })
   app.post('/api/folders/:id/apply-note-settings', async (c) => {
     const folder = state.folders.get(c.req.param('id'))
     if (!folder) return apiError(404, 'not_found', 'Folder not found')
-    const body = await jsonBody(c.req.raw)
-    const includeDescendants = body.includeDescendants === true
-    const settings = folder.noteSettings ?? null
-    if (!settings) return c.json({ applied: 0, candidates: 0 })
+    const settings = effectiveFolderSettings(state, folder.id)
+    if (!settings) return c.json({ applied: 0, candidates: 0, folders: 0 })
 
+    // 自身 + 一路跟随父级的后代；遇到「有自己的设置」的文件夹就停。
     const ids = new Set<string>([folder.id])
-    if (includeDescendants) {
-      for (const id of folderDescendants(state, folder.id)) ids.add(id)
+    const walk = (parentId: string) => {
+      for (const child of state.folders.values()) {
+        if (child.parentId !== parentId) continue
+        if (child.noteSettings) continue
+        ids.add(child.id)
+        walk(child.id)
+      }
     }
+    walk(folder.id)
     const notes = [...state.notes.values()].filter(
       (note) => note.deletedAt === null && note.folderId !== null && ids.has(note.folderId),
     )
@@ -607,7 +617,7 @@ export function createDemoBackend(): DemoBackend {
       }
     }
     state.cursor++
-    return c.json({ applied, candidates: notes.length })
+    return c.json({ applied, candidates: notes.length, folders: ids.size })
   })
 
   app.delete('/api/folders/:id', (c) => {
@@ -1219,12 +1229,13 @@ function purgeNote(state: DemoState, id: string): void {
   state.cursor++
 }
 
-/** 文件夹设置合并：`undefined` 不变、`null` 清空；全部清空后不再保留对象。 */
+/** 文件夹设置合并：`undefined` 不变、`null` 清空；跟随父级（true）直接清空自己的行。 */
 function demoMergeFolderNoteSettings(
   current: FolderNoteSettings | null,
   patch: unknown,
+  seed: FolderNoteSettings | null = null,
 ): FolderNoteSettings | null {
-  const base: FolderNoteSettings = current ?? {
+  const base: FolderNoteSettings = current ?? seed ?? {
     summaryEnabled: null,
     aiMode: null,
     autoGenerate: null,
@@ -1232,7 +1243,8 @@ function demoMergeFolderNoteSettings(
     aiSearchEnabled: null,
   }
   if (!patch || typeof patch !== 'object') return current
-  const raw = patch as Partial<FolderNoteSettings>
+  const raw = patch as Partial<FolderNoteSettings> & { followParent?: boolean }
+  if (raw.followParent === true) return null
   const flag = (key: 'summaryEnabled' | 'autoGenerate' | 'aiEnabled' | 'aiSearchEnabled') => {
     const value = raw[key]
     if (value === undefined) return base[key]
@@ -1247,7 +1259,8 @@ function demoMergeFolderNoteSettings(
   }
   const empty = next.summaryEnabled === null && next.aiMode === null && next.autoGenerate === null
     && next.aiEnabled === null && next.aiSearchEnabled === null
-  return empty ? null : next
+  // 不跟随之后即便全空也要保留一行，否则会被当成「跟随父级」。
+  return empty ? { ...next } : next
 }
 
 /** 文件夹默认值 → demo 的摘要设置（demo 只模拟摘要相关三项）。 */

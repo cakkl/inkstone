@@ -13,7 +13,7 @@ import type {
   BackupTargetPatchInput,
   Backlink,
   Folder,
-  FolderNoteSettings,
+  FolderNoteSettingsPatch,
   ImportResult,
   ListNotesResponse,
   McpAiSearchStatus,
@@ -417,13 +417,12 @@ export const api = {
       beforeId?: string | null
       icon?: string | null
       color?: string | null
-      noteSettings?: Partial<FolderNoteSettings>
+      noteSettings?: FolderNoteSettingsPatch
     }) =>
       request<Folder>(`/api/folders/${id}`, { method: 'PATCH', body }),
-    applyNoteSettings: (id: string, includeDescendants: boolean) =>
-      request<{ applied: number; candidates: number }>(`/api/folders/${id}/apply-note-settings`, {
+    applyNoteSettings: (id: string) =>
+      request<{ applied: number; candidates: number; folders: number }>(`/api/folders/${id}/apply-note-settings`, {
         method: 'POST',
-        body: { includeDescendants },
       }),
     remove: (id: string, strategy: 'move-up' | 'delete' = 'move-up') =>
       request<{ ok: true }>(`/api/folders/${id}?strategy=${strategy}`, { method: 'DELETE' }),

@@ -3,14 +3,14 @@ import { ChevronLeft, ChevronRight } from 'lucide-react'
 import type { Folder, FolderNoteSettings as Settings } from '@shared/types'
 import { api, ApiError } from '../../lib/api'
 import { t } from '../../lib/i18n'
-import { Drawer } from '../../components/overlay'
+import { Drawer, confirm } from '../../components/overlay'
 import { Segmented, Switch } from '../../components/form'
 import { Button } from '../../components/primitives'
 import { useUi } from '../../store/ui'
 import { useSession } from '../../store/session'
 import { useNotes } from '../../store/notes'
 
-/** 三态：跟随用户 / 开启 / 关闭。文件夹层没有「继承父文件夹」的概念。 */
+/** 三态：跟随默认 / 开启 / 关闭。文件夹层没有「继承父文件夹」以外的层级。 */
 type Tri = 'inherit' | 'on' | 'off'
 type Page = 'root' | 'summary'
 
@@ -33,7 +33,7 @@ const triOptions = (): { value: Tri; label: string }[] => [
 
 /**
  * 文件夹级默认设置：新建笔记时自动套用，避免「忘了关 AI」。
- * 结构与笔记设置一致：根页放 AI 总闸与语义搜索，摘要收进子页。
+ * 默认跟随父文件夹（没有自己的设置行）；关掉跟随才使用自己的值。
  */
 export function FolderNoteSettings({ open, folder, onClose }: {
   open: boolean
@@ -42,32 +42,47 @@ export function FolderNoteSettings({ open, folder, onClose }: {
 }) {
   const toast = useUi((s) => s.toast)
   const patchFolder = useNotes((s) => s.patchFolder)
+  const folders = useNotes((s) => s.folders)
   const instanceAi = useSession((s) => s.site?.aiSummary.enabled ?? true)
   const instanceAuto = useSession((s) => s.site?.aiSummary.allowAutoGenerate ?? true)
   const [page, setPage] = useState<Page>('root')
-  const [includeChildren, setIncludeChildren] = useState(false)
   const [applying, setApplying] = useState(false)
 
   useEffect(() => {
-    if (!open) {
-      setPage('root')
-      setIncludeChildren(false)
-    }
+    if (!open) setPage('root')
   }, [open])
 
-  const settings = folder?.noteSettings ?? EMPTY
+  const isTopLevel = !folder?.parentId
+  // 顶层没有可跟随的对象，始终用自己的值（可编辑）。
+  const following = !isTopLevel && !folder?.noteSettings
+  const own = folder?.noteSettings ?? EMPTY
+  // 跟随时显示父级生效值，否则显示自己的值。
+  const settings = following ? folder?.noteSettingsEffective ?? EMPTY : own
+  const disabled = following
   const aiEnabled = settings.aiEnabled !== false
+  const showAiSections = instanceAi && aiEnabled && settings.summaryEnabled !== false
 
   const update = (patch: Partial<Settings>) => {
     if (!folder) return
     patchFolder(folder.id, { noteSettings: patch })
   }
 
+  const setFollowing = (next: boolean) => {
+    if (!folder) return
+    patchFolder(folder.id, { noteSettings: { followParent: next } as Partial<Settings> })
+  }
+
   const applyToExisting = async () => {
     if (!folder || applying) return
+    const ok = await confirm({
+      title: t('folders.apply_to_existing'),
+      description: t('folders.apply_confirm'),
+      confirmLabel: t('folders.apply_to_existing'),
+    })
+    if (!ok) return
     setApplying(true)
     try {
-      const result = await api.folders.applyNoteSettings(folder.id, includeChildren)
+      const result = await api.folders.applyNoteSettings(folder.id)
       toast({ title: t('folders.apply_done', { value0: result.applied }), tone: 'success' })
     } catch (error) {
       toast({
@@ -81,13 +96,28 @@ export function FolderNoteSettings({ open, folder, onClose }: {
   }
 
   const summaryState = toTri(settings.summaryEnabled)
-  /** 摘要面板关闭时，下方的 AI 摘要 / 自动生成对新建笔记没有意义，跟着隐藏。 */
-  const showAiSections = instanceAi && aiEnabled && settings.summaryEnabled !== false
+  const childCount = folder ? countFollowingChildren(folders, folder.id) : 0
 
   return (
     <Drawer open={open} onClose={onClose} title={t('folders.note_defaults')} width={380}>
       {folder && (page === 'root' ? (
         <div className="px-4 py-1">
+          {!isTopLevel && (
+            <div className="flex items-center justify-between gap-4 border-b border-[var(--border-subtle)] py-3">
+              <div className="min-w-0 flex-1">
+                <div className="text-[13px] font-medium text-[var(--text-primary)]">{t('folders.follow_parent')}</div>
+                <div className="mt-0.5 text-[11.5px] leading-relaxed text-[var(--text-tertiary)]">
+                  {t('folders.follow_parent_hint')}
+                </div>
+              </div>
+              <Switch
+                checked={following}
+                onChange={setFollowing}
+                label={t('folders.follow_parent')}
+              />
+            </div>
+          )}
+
           <p className="py-3 text-[11.5px] leading-relaxed text-[var(--text-tertiary)]">
             {t('folders.note_defaults_hint')}
           </p>
@@ -102,6 +132,7 @@ export function FolderNoteSettings({ open, folder, onClose }: {
               </div>
               <Segmented
                 value={toTri(settings.aiEnabled)}
+                disabled={disabled}
                 onChange={(value) => update({ aiEnabled: fromTri(value) })}
                 options={triOptions()}
               />
@@ -118,6 +149,7 @@ export function FolderNoteSettings({ open, folder, onClose }: {
               </div>
               <Segmented
                 value={toTri(settings.aiSearchEnabled)}
+                disabled={disabled}
                 onChange={(value) => update({ aiSearchEnabled: fromTri(value) })}
                 options={triOptions()}
               />
@@ -139,14 +171,6 @@ export function FolderNoteSettings({ open, folder, onClose }: {
           </button>
 
           <div className="space-y-2.5 border-t border-[var(--border-subtle)] py-4">
-            <label className="flex items-center justify-between gap-3 text-[12.5px] text-[var(--text-secondary)]">
-              <span>{t('folders.includes_subfolders')}</span>
-              <Switch
-                checked={includeChildren}
-                onChange={setIncludeChildren}
-                label={t('folders.includes_subfolders')}
-              />
-            </label>
             <p className="text-[11.5px] leading-relaxed text-[var(--text-tertiary)]">
               {t('folders.apply_existing_hint')}
             </p>
@@ -154,10 +178,12 @@ export function FolderNoteSettings({ open, folder, onClose }: {
               variant="secondary"
               block
               loading={applying}
-              disabled={!folder.noteSettings}
+              disabled={!folder.noteSettingsEffective}
               onClick={() => void applyToExisting()}
             >
-              {t('folders.apply_to_existing')}
+              {childCount > 0
+                ? t('folders.apply_to_existing_scoped', { value0: childCount })
+                : t('folders.apply_to_existing')}
             </Button>
           </div>
         </div>
@@ -178,6 +204,7 @@ export function FolderNoteSettings({ open, folder, onClose }: {
             </h3>
             <Segmented
               value={summaryState}
+              disabled={disabled}
               onChange={(value) => update({ summaryEnabled: fromTri(value) })}
               options={triOptions()}
             />
@@ -194,6 +221,7 @@ export function FolderNoteSettings({ open, folder, onClose }: {
                 </h3>
                 <Segmented
                   value={settings.aiMode === 'enabled' ? 'on' : settings.aiMode === 'disabled' ? 'off' : 'inherit'}
+                  disabled={disabled}
                   onChange={(value) => update({
                     aiMode: value === 'inherit' ? null : value === 'on' ? 'enabled' : 'disabled',
                   })}
@@ -208,6 +236,7 @@ export function FolderNoteSettings({ open, folder, onClose }: {
                   </h3>
                   <Segmented
                     value={toTri(settings.autoGenerate)}
+                    disabled={disabled}
                     onChange={(value) => update({ autoGenerate: fromTri(value) })}
                     options={triOptions()}
                   />
@@ -219,4 +248,25 @@ export function FolderNoteSettings({ open, folder, onClose }: {
       ))}
     </Drawer>
   )
+}
+
+/** 统计「一路跟随父级」的子文件夹数量，用于按钮文案。 */
+function countFollowingChildren(folders: Folder[], rootId: string): number {
+  const childrenOf = new Map<string | null, Folder[]>()
+  for (const folder of folders) {
+    const key = folder.parentId
+    const list = childrenOf.get(key) ?? []
+    list.push(folder)
+    childrenOf.set(key, list)
+  }
+  let count = 0
+  const walk = (parentId: string) => {
+    for (const child of childrenOf.get(parentId) ?? []) {
+      if (child.noteSettings) continue
+      count += 1
+      walk(child.id)
+    }
+  }
+  walk(rootId)
+  return count
 }
