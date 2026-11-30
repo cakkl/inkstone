@@ -1,7 +1,7 @@
 import { LIMITS } from '@shared/constants'
 import { countText, deriveExcerpt, deriveTitle } from '@shared/markdown-utils'
 import { truncateText, utf8ByteLength } from '@shared/text-utils'
-import type { Note } from '@shared/types'
+import type { Note, NoteSummarySettings } from '@shared/types'
 import { NOTE_COLUMNS_FULL, toNote, type NoteRow } from '../db/rows'
 import { FTS_NOTE_MATCH_SQL } from '../db/fts'
 import { buildNoteDerivedStatements, LINK_TARGET_SUBQUERY, warnTruncatedDerived } from '../db/writes'
@@ -12,6 +12,8 @@ import { isValidId, newId } from '../lib/id'
 import { broadcastUserCursor } from '../lib/notify'
 import { assertContentSize } from '../lib/request'
 import { enqueueNoteIndex } from './ai-search'
+import { insertNoteFlags, loadFolderNoteFlags, resolveNewNoteFlags } from '../summary/policy'
+import { applyNoteAiSettings, type NoteSettingsPatch } from '../summary/note-settings'
 import { runIdempotent } from './operations'
 import { buildOutline } from './retrieval'
 
@@ -32,6 +34,7 @@ export async function createMcpNote(
     title?: string
     content?: string
     folderId?: string | null
+    noteSettings?: Partial<NoteSummarySettings>
   },
 ): Promise<Note> {
   const id = input.noteId ?? newId()
@@ -52,6 +55,9 @@ export async function createMcpNote(
       assertContentSize(content)
       const title = resolveTitle(input.title ?? deriveTitle(content))
       const folderId = await resolveFolderId(context.env.DB, context.userId, input.folderId ?? null)
+      // 设置来源：显式传入 > 文件夹默认 > 不写行（保持跟随用户）。
+      const folderSettings = folderId ? await loadFolderNoteFlags(context.env.DB, context.userId, folderId) : null
+      const noteFlags = resolveNewNoteFlags(folderSettings, input.noteSettings)
       const now = Date.now()
       const excerpt = deriveExcerpt(content)
       const { words, chars } = countText(content)
@@ -87,6 +93,7 @@ export async function createMcpNote(
       ).bind(context.userId, id, now, hash)
       await context.env.DB.batch([insert, ...derived.statements, change])
       const note = await loadNote(context.env.DB, context.userId, id)
+      if (noteFlags) await insertNoteFlags(context.env.DB, context.userId, id, noteFlags)
       await enqueueNoteIndex(context.env.DB, context.userId, id, 'embed')
       await afterMutation(context)
       return note
@@ -156,6 +163,52 @@ export async function organizeMcpNote(
         ...(input.archived !== undefined ? { isArchived: input.archived } : {}),
         ...(input.pinned !== undefined ? { isPinned: input.pinned } : {}),
       })
+    },
+  })
+}
+
+export interface McpNoteSettingsResult {
+  noteId: string
+  settings: NoteSummarySettings
+}
+
+/**
+ * 修改已有笔记的 AI 设置。走 `applyNoteAiSettings`，与 HTTP 路由共享清理副作用。
+ */
+export async function updateMcpNoteSettings(
+  context: McpWriteContext,
+  input: {
+    operationId: string
+    noteId: string
+    expectedRev: number
+    patch: NoteSettingsPatch
+  },
+): Promise<McpNoteSettingsResult> {
+  return runIdempotent({
+    db: context.env.DB,
+    userId: context.userId,
+    operationId: input.operationId,
+    tool: 'update_note_settings',
+    request: input,
+    recovery: { noteId: input.noteId, expectedRev: input.expectedRev },
+    execute: async () => {
+      const row = await loadNoteRow(context.env.DB, context.userId, input.noteId)
+      assertExpectedRevision(row, input.expectedRev)
+      if (row.deleted_at !== null) throw ApiError.notFound('The note is in the trash')
+      // 用户级开关影响「打开自动生成时是否排队」，必须取真实设置而不是默认值。
+      const user = await context.env.DB
+        .prepare(`SELECT settings FROM users WHERE id = ?1`)
+        .bind(context.userId)
+        .first<{ settings: string }>()
+      const settings = await applyNoteAiSettings({
+        db: context.env.DB,
+        userId: context.userId,
+        note: { id: row.id, title: row.title, content: row.content },
+        settingsRaw: user?.settings ?? '{}',
+        patch: input.patch,
+      })
+      await afterMutation(context)
+      return { noteId: row.id, settings }
     },
   })
 }
