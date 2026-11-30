@@ -7,6 +7,7 @@ import { ApiError } from '../lib/errors'
 import { clampInt } from '../lib/request'
 import { requireAuth } from '../middleware/auth'
 import { attachNoteSummaries, loadNoteSummaryBundles } from '../summary/sync-rows'
+import { attachFolderNoteSettings, loadAllFolderNoteSettings } from '../summary/policy'
 
 export const syncRoutes = new Hono<AppBindings>()
 
@@ -166,6 +167,8 @@ syncRoutes.get('/', requireAuth, async (c) => {
   for (const id of tagIds) if (!gotTags.has(id)) deletions.push({ entity: 'tag', id })
 
   const bundles = await loadNoteSummaryBundles(c.env.DB, userId, notes.map((note) => note.id))
+  // 文件夹默认设置必须随同步下发：缺了它客户端会丢掉设置、再被下次拉取补回（界面闪烁）。
+  const folderSettings = await loadAllFolderNoteSettings(c.env.DB, userId)
   const body: SyncResponse = {
     cursor,
     full: false,
@@ -176,7 +179,7 @@ syncRoutes.get('/', requireAuth, async (c) => {
     profileChanged,
     siteChanged,
     notes: attachNoteSummaries(notes.map(toNoteSummary), bundles),
-    folders: folders.map(toFolder),
+    folders: folders.map((row) => attachFolderNoteSettings(toFolder(row), folderSettings)),
     tags: tags.map(toTag),
     links: await loadLinks(c.env.DB, userId, notes.map((note) => note.id)),
     deletions,
@@ -244,6 +247,7 @@ async function fullSnapshot(
   const pageNotes = notes.results.slice(0, LIMITS.syncBatchSize)
   const hasMore = notes.results.length > LIMITS.syncBatchSize
   const bundles = await loadNoteSummaryBundles(db, userId, pageNotes.map((note) => note.id))
+  const folderSettings = await loadAllFolderNoteSettings(db, userId)
 
   return {
     cursor,
@@ -255,7 +259,7 @@ async function fullSnapshot(
     profileChanged: true,
     siteChanged: true,
     notes: attachNoteSummaries(pageNotes.map(toNoteSummary), bundles),
-    folders: folders.results.map(toFolder),
+    folders: folders.results.map((row) => attachFolderNoteSettings(toFolder(row), folderSettings)),
     tags: tags.results.map(toTag),
     links: await loadLinks(db, userId, pageNotes.map((note) => note.id)),
     deletions: [],

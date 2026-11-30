@@ -29,6 +29,7 @@ import { assertContentSize, clampInt, JSON_BODY_LIMITS, readJson } from '../lib/
 import { requireAuth } from '../middleware/auth'
 import { aiDeleteNeededSql, enqueueNoteIndex, noteIndexQueueStatement } from '../mcp/ai-search'
 import { enqueueSummary, dropQueuedSummary } from '../summary/queue'
+import { insertNoteFlags, loadFolderNoteFlags, resolveNewNoteFlags } from '../summary/policy'
 import { summarySourceHash } from '../summary/service'
 import { attachNoteSummaries, loadNoteSummaryBundles } from '../summary/sync-rows'
 
@@ -300,6 +301,9 @@ notesRoutes.post('/', async (c) => {
   const { words, chars } = countText(content)
   const hash = await sha256Hex(content)
   const folderId = await resolveFolderId(c.env.DB, userId, body.folderId ?? null)
+  // 设置来源：显式传入 > 文件夹默认 > 不写行（保持跟随用户）。
+  const folderSettings = folderId ? await loadFolderNoteFlags(c.env.DB, userId, folderId) : null
+  const noteFlags = resolveNewNoteFlags(folderSettings, body.noteSettings)
 
   const insert = c.env.DB.prepare(
     `INSERT OR IGNORE INTO notes (id, user_id, folder_id, title, content, excerpt, rev, word_count, char_count,
@@ -337,6 +341,7 @@ notesRoutes.post('/', async (c) => {
   if (!created) throw ApiError.conflict('This note id is already in use')
   await broadcastCursor(c)
   if (insertResult?.meta.changes) {
+    if (noteFlags) await insertNoteFlags(c.env.DB, userId, id, noteFlags)
     await enqueueNoteIndex(c.env.DB, userId, id, 'embed')
     scheduleFtsDrain(c)
   }

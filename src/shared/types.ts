@@ -268,6 +268,20 @@ export interface Folder {
   updatedAt: number
 
   noteCount?: number
+  /** 新建笔记时套用的默认设置；缺省表示该文件夹不指定。 */
+  noteSettings?: FolderNoteSettings | null
+}
+
+/**
+ * 文件夹级笔记默认设置：`null` 表示「本文件夹不表态」，新建笔记时不写入该字段。
+ * 与 `NoteSummarySettings` 不同：笔记级的 `aiEnabled` 缺省即「允许」，这里 `null` 是真的不指定。
+ */
+export interface FolderNoteSettings {
+  summaryEnabled: boolean | null
+  aiMode: AiSummaryNoteMode | null
+  autoGenerate: boolean | null
+  aiEnabled: boolean | null
+  aiSearchEnabled: boolean | null
 }
 
 export interface Tag {
@@ -348,6 +362,8 @@ export interface CreateNoteBody {
   content?: string
   folderId?: string | null
   isStarred?: boolean
+  /** 笔记级 AI 设置；不传则按文件夹默认（若有）处理。 */
+  noteSettings?: Partial<NoteSummarySettings>
 }
 
 export interface PatchNoteBody {

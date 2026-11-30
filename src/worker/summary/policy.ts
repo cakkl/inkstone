@@ -1,6 +1,6 @@
 import { mergeSettings } from '@shared/constants'
 import { computeSummaryPolicy, type SummaryPolicy } from '@shared/summary-policy'
-import type { AiSummaryNoteMode } from '@shared/types'
+import type { AiSummaryNoteMode, Folder, FolderNoteSettings, NoteSummarySettings } from '@shared/types'
 import { getAiSummarySettings } from '../lib/instance-settings'
 import { notifySummaryChanged } from './sync-rows'
 
@@ -98,6 +98,263 @@ export async function setNoteFlags(
     )
     .run()
   await notifySummaryChanged(db, userId, noteId)
+}
+
+/** 直接写入笔记设置行（新建笔记专用：无需先读、也无需同步通知）。 */
+export async function insertNoteFlags(
+  db: D1Database,
+  userId: string,
+  noteId: string,
+  flags: NoteSummaryFlags,
+): Promise<void> {
+  const encode = (value: boolean | null) => (value === null ? null : value ? 1 : 0)
+  await db
+    .prepare(
+      `INSERT INTO note_ai_settings
+         (note_id, user_id, auto_mode, auto_generate, summary_enabled, ai_enabled, ai_search_enabled, updated_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+       ON CONFLICT(note_id) DO NOTHING`,
+    )
+    .bind(
+      noteId,
+      userId,
+      flags.aiMode,
+      encode(flags.autoGenerate),
+      encode(flags.summaryEnabled),
+      flags.aiEnabled ? 1 : 0,
+      flags.aiSearchEnabled ? 1 : 0,
+      Date.now(),
+    )
+    .run()
+}
+
+// ── 文件夹级默认设置 ─────────────────────────────────────────────
+// 语义：列值为 NULL = 本文件夹不指定，新建笔记时不写入该字段（保持「跟随用户」）。
+
+export async function loadFolderNoteFlags(
+  db: D1Database,
+  userId: string,
+  folderId: string,
+): Promise<FolderNoteSettings | null> {
+  const row = await db
+    .prepare(
+      `SELECT summary_enabled, auto_mode, auto_generate, ai_enabled, ai_search_enabled
+         FROM folder_note_settings WHERE folder_id = ?1 AND user_id = ?2`,
+    )
+    .bind(folderId, userId)
+    .first<{
+      summary_enabled: number | null
+      auto_mode: string | null
+      auto_generate: number | null
+      ai_enabled: number | null
+      ai_search_enabled: number | null
+    }>()
+  if (!row) return null
+  return {
+    summaryEnabled: parseFlag(row.summary_enabled),
+    aiMode: row.auto_mode === 'enabled' || row.auto_mode === 'disabled' ? row.auto_mode : null,
+    autoGenerate: parseFlag(row.auto_generate),
+    aiEnabled: parseFlag(row.ai_enabled),
+    aiSearchEnabled: parseFlag(row.ai_search_enabled),
+  }
+}
+
+/** 全部为 NULL 视为「没有设置」：存进去只会白占一行，直接删除。 */
+export function isFolderNoteSettingsEmpty(value: FolderNoteSettings): boolean {
+  return value.summaryEnabled === null
+    && value.aiMode === null
+    && value.autoGenerate === null
+    && value.aiEnabled === null
+    && value.aiSearchEnabled === null
+}
+
+/** 部分更新：`undefined` = 不变，`null` = 清空该字段。全部清空后整行删除。 */
+export async function setFolderNoteFlags(
+  db: D1Database,
+  userId: string,
+  folderId: string,
+  patch: Partial<FolderNoteSettings>,
+): Promise<FolderNoteSettings | null> {
+  const current = await loadFolderNoteFlags(db, userId, folderId) ?? {
+    summaryEnabled: null,
+    aiMode: null,
+    autoGenerate: null,
+    aiEnabled: null,
+    aiSearchEnabled: null,
+  }
+  const next: FolderNoteSettings = {
+    summaryEnabled: patch.summaryEnabled === undefined ? current.summaryEnabled : patch.summaryEnabled,
+    aiMode: patch.aiMode === undefined ? current.aiMode : patch.aiMode,
+    autoGenerate: patch.autoGenerate === undefined ? current.autoGenerate : patch.autoGenerate,
+    aiEnabled: patch.aiEnabled === undefined ? current.aiEnabled : patch.aiEnabled,
+    aiSearchEnabled: patch.aiSearchEnabled === undefined ? current.aiSearchEnabled : patch.aiSearchEnabled,
+  }
+  if (isFolderNoteSettingsEmpty(next)) {
+    await db
+      .prepare(`DELETE FROM folder_note_settings WHERE folder_id = ?1 AND user_id = ?2`)
+      .bind(folderId, userId)
+      .run()
+    return null
+  }
+  const encode = (value: boolean | null) => (value === null ? null : value ? 1 : 0)
+  await db
+    .prepare(
+      `INSERT INTO folder_note_settings
+         (folder_id, user_id, summary_enabled, auto_mode, auto_generate, ai_enabled, ai_search_enabled, updated_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+       ON CONFLICT(folder_id) DO UPDATE SET
+         summary_enabled = excluded.summary_enabled,
+         auto_mode = excluded.auto_mode,
+         auto_generate = excluded.auto_generate,
+         ai_enabled = excluded.ai_enabled,
+         ai_search_enabled = excluded.ai_search_enabled,
+         updated_at = excluded.updated_at
+       WHERE folder_note_settings.user_id = excluded.user_id`,
+    )
+    .bind(
+      folderId,
+      userId,
+      encode(next.summaryEnabled),
+      next.aiMode,
+      encode(next.autoGenerate),
+      encode(next.aiEnabled),
+      encode(next.aiSearchEnabled),
+      Date.now(),
+    )
+    .run()
+  return next
+}
+
+/** 批量读取某用户的文件夹默认设置；列表与同步接口共用，避免两处口径不同。 */
+export async function loadAllFolderNoteSettings(
+  db: D1Database,
+  userId: string,
+): Promise<Map<string, FolderNoteSettings>> {
+  const { results } = await db
+    .prepare(
+      `SELECT folder_id, summary_enabled, auto_mode, auto_generate, ai_enabled, ai_search_enabled
+         FROM folder_note_settings WHERE user_id = ?1`,
+    )
+    .bind(userId)
+    .all<{
+      folder_id: string
+      summary_enabled: number | null
+      auto_mode: string | null
+      auto_generate: number | null
+      ai_enabled: number | null
+      ai_search_enabled: number | null
+    }>()
+  const map = new Map<string, FolderNoteSettings>()
+  for (const row of results) {
+    map.set(row.folder_id, {
+      summaryEnabled: parseFlag(row.summary_enabled),
+      aiMode: row.auto_mode === 'enabled' || row.auto_mode === 'disabled' ? row.auto_mode : null,
+      autoGenerate: parseFlag(row.auto_generate),
+      aiEnabled: parseFlag(row.ai_enabled),
+      aiSearchEnabled: parseFlag(row.ai_search_enabled),
+    })
+  }
+  return map
+}
+
+/** 有设置才挂上去：`noteSettings` 缺席表示「该文件夹不指定」。 */
+export function attachFolderNoteSettings(
+  folder: Folder,
+  settings: Map<string, FolderNoteSettings>,
+): Folder {
+  const value = settings.get(folder.id)
+  if (value) folder.noteSettings = value
+  return folder
+}
+
+/** 文件夹默认值 → 笔记设置行；未指定的字段取笔记级默认（跟随 / 允许）。 */
+export function noteFlagsFromFolderDefaults(folder: FolderNoteSettings): NoteSummaryFlags {
+  return {
+    summaryEnabled: folder.summaryEnabled,
+    aiMode: folder.aiMode ?? 'inherit',
+    autoGenerate: folder.autoGenerate,
+    aiEnabled: folder.aiEnabled ?? true,
+    aiSearchEnabled: folder.aiSearchEnabled ?? true,
+  }
+}
+
+/**
+ * 新建笔记时的设置来源：显式传入优先，其次文件夹默认，都没有时不写行（保持跟随）。
+ */
+export function resolveNewNoteFlags(
+  folder: FolderNoteSettings | null,
+  explicit: Partial<NoteSummarySettings> | undefined,
+): NoteSummaryFlags | null {
+  const provided = explicit !== undefined && Object.values(explicit).some((value) => value !== undefined)
+  if (!folder && !provided) return null
+  const base = folder ? noteFlagsFromFolderDefaults(folder) : null
+  return {
+    summaryEnabled: explicit?.summaryEnabled !== undefined ? explicit.summaryEnabled : base?.summaryEnabled ?? null,
+    aiMode: explicit?.aiMode ?? base?.aiMode ?? 'inherit',
+    autoGenerate: explicit?.autoGenerate !== undefined ? explicit.autoGenerate : base?.autoGenerate ?? null,
+    aiEnabled: explicit?.aiEnabled !== undefined ? explicit.aiEnabled : base?.aiEnabled ?? true,
+    aiSearchEnabled: explicit?.aiSearchEnabled !== undefined ? explicit.aiSearchEnabled : base?.aiSearchEnabled ?? true,
+  }
+}
+
+/** D1 单个查询最多 99 个绑定参数，按 80 分块留余量。 */
+const NOTE_SETTINGS_CHUNK = 80
+
+/** 把文件夹默认值补到一批笔记里「从未设置过」的那些笔记；已有设置行的一律不动。 */
+export async function applyFolderDefaultsToNotes(
+  db: D1Database,
+  userId: string,
+  folder: FolderNoteSettings,
+  noteIds: readonly string[],
+): Promise<number> {
+  if (noteIds.length === 0) return 0
+  const flags = noteFlagsFromFolderDefaults(folder)
+  const encode = (value: boolean | null) => (value === null ? null : value ? 1 : 0)
+  const now = Date.now()
+  let applied = 0
+  for (let offset = 0; offset < noteIds.length; offset += NOTE_SETTINGS_CHUNK) {
+    const chunk = noteIds.slice(offset, offset + NOTE_SETTINGS_CHUNK)
+    // 先挑出没有设置行的：既避免白写，也拿到 id 好回推同步通知。
+    const marks = chunk.map((_, index) => `?${index + 2}`).join(', ')
+    const { results } = await db
+      .prepare(
+        `SELECT n.id FROM notes n
+           LEFT JOIN note_ai_settings s ON s.note_id = n.id AND s.user_id = n.user_id
+          WHERE n.user_id = ?1 AND n.deleted_at IS NULL
+            AND s.note_id IS NULL AND n.id IN (${marks})`,
+      )
+      .bind(userId, ...chunk)
+      .all<{ id: string }>()
+    if (results.length === 0) continue
+    await db.batch(
+      results.map(({ id }) =>
+        db
+          .prepare(
+            `INSERT INTO note_ai_settings
+               (note_id, user_id, auto_mode, auto_generate, summary_enabled, ai_enabled, ai_search_enabled, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)`,
+          )
+          .bind(
+            id,
+            userId,
+            flags.aiMode,
+            encode(flags.autoGenerate),
+            encode(flags.summaryEnabled),
+            flags.aiEnabled ? 1 : 0,
+            flags.aiSearchEnabled ? 1 : 0,
+            now,
+          ),
+      ),
+    )
+    for (let index = 0; index < results.length; index += NOTE_SETTINGS_CHUNK) {
+      const page = results.slice(index, index + NOTE_SETTINGS_CHUNK)
+      await db.batch(page.map(({ id }) => db.prepare(
+        `INSERT INTO changes (user_id, entity, entity_id, op, at) VALUES (?1, 'summary', ?2, 'upsert', ?3)`,
+      ).bind(userId, id, now)))
+    }
+    applied += results.length
+  }
+  return applied
 }
 
 /** 判定入口（路由/队列共用）：读取三层设置后交给 `@shared/summary-policy` 算。 */

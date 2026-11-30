@@ -2,16 +2,24 @@ import { Hono } from 'hono'
 import { LIMITS } from '@shared/constants'
 import { organizerColorOrNull } from '@shared/organizer-colors'
 import { truncateText } from '@shared/text-utils'
-import type { Folder } from '@shared/types'
+import type { Folder, FolderNoteSettings } from '@shared/types'
 import type { AppBindings } from '../env'
 import { toFolder, type FolderRow } from '../db/rows'
 import { FTS_QUEUE_CONFLICT_SQL } from '../db/writes'
 import { ApiError } from '../lib/errors'
 import { isValidId, newId } from '../lib/id'
 import { broadcastCursor } from '../lib/notify'
-import { JSON_BODY_LIMITS, readJson } from '../lib/request'
+import { JSON_BODY_LIMITS, readJson, readOptionalJson } from '../lib/request'
 import { requireAuth } from '../middleware/auth'
 import { aiDeleteNeededSql } from '../mcp/ai-search'
+import {
+  applyFolderDefaultsToNotes,
+  attachFolderNoteSettings,
+  isFolderNoteSettingsEmpty,
+  loadAllFolderNoteSettings,
+  loadFolderNoteFlags,
+  setFolderNoteFlags,
+} from '../summary/policy'
 
 export const foldersRoutes = new Hono<AppBindings>()
 
@@ -20,14 +28,20 @@ foldersRoutes.use('*', requireAuth)
 const FOLDER_SELECT = `f.id, f.parent_id, f.name, f.icon, f.color, f.position, f.created_at, f.updated_at`
 
 foldersRoutes.get('/', async (c) => {
-  const { results } = await c.env.DB.prepare(
-    `SELECT ${FOLDER_SELECT} FROM folders f
-      WHERE f.user_id = ?1 AND f.deleted_at IS NULL
-      ORDER BY f.position ASC, f.created_at ASC, f.id ASC`,
-  )
-    .bind(c.get('userId'))
-    .all<FolderRow>()
-  return c.json({ folders: results.map(toFolder) })
+  const userId = c.get('userId')
+  const [{ results }, settings] = await Promise.all([
+    c.env.DB.prepare(
+      `SELECT ${FOLDER_SELECT} FROM folders f
+        WHERE f.user_id = ?1 AND f.deleted_at IS NULL
+        ORDER BY f.position ASC, f.created_at ASC, f.id ASC`,
+    )
+      .bind(userId)
+      .all<FolderRow>(),
+    loadAllFolderNoteSettings(c.env.DB, userId),
+  ])
+  return c.json({
+    folders: results.map((row) => attachFolderNoteSettings(toFolder(row), settings)),
+  })
 })
 
 foldersRoutes.post('/', async (c) => {
@@ -125,6 +139,13 @@ foldersRoutes.patch('/:id', async (c) => {
     beforeId?: string | null
     icon?: string | null
     color?: string | null
+    noteSettings?: {
+      summaryEnabled?: boolean | null
+      aiMode?: string | null
+      autoGenerate?: boolean | null
+      aiEnabled?: boolean | null
+      aiSearchEnabled?: boolean | null
+    }
   }>(c, JSON_BODY_LIMITS.small)
 
   const existing = await c.env.DB.prepare(
@@ -133,6 +154,15 @@ foldersRoutes.patch('/:id', async (c) => {
     .bind(id, userId)
     .first<{ id: string; parent_id: string | null; updated_at: number }>()
   if (!existing) throw ApiError.notFound('Folder not found')
+
+  // 笔记默认设置与文件夹属性互不依赖，先落它；失败时不需要回滚已改的文件夹。
+  const settingsChanged = body.noteSettings !== undefined
+  if (settingsChanged) {
+    if (!body.noteSettings || typeof body.noteSettings !== 'object') {
+      throw ApiError.badRequest('noteSettings must be an object')
+    }
+    await setFolderNoteFlags(c.env.DB, userId, id, parseFolderNoteSettingsPatch(body.noteSettings))
+  }
 
   const sets: string[] = []
   const binds: unknown[] = []
@@ -200,7 +230,16 @@ foldersRoutes.patch('/:id', async (c) => {
       sets.push(`position = ?${binds.length}`)
     }
   }
-  if (!sets.length) return c.json(await loadFolder(c.env.DB, userId, id))
+  if (!sets.length) {
+    // 只改了笔记默认设置时也要留一条文件夹变更，其他设备才会重取。
+    if (settingsChanged) {
+      await c.env.DB.prepare(
+        `INSERT INTO changes (user_id, entity, entity_id, op, at) VALUES (?1, 'folder', ?2, 'upsert', ?3)`,
+      ).bind(userId, id, Date.now()).run()
+      await broadcastCursor(c)
+    }
+    return c.json(await loadFolder(c.env.DB, userId, id))
+  }
 
   const updatedAt = Math.max(Date.now(), existing.updated_at + 1)
   binds.push(updatedAt)
@@ -388,9 +427,103 @@ foldersRoutes.delete('/:id', async (c) => {
   }
 
   await broadcastCursor(c)
+  // 文件夹已删（含子树），对应的默认设置行一并清掉。
+  await c.env.DB.prepare(
+    `DELETE FROM folder_note_settings
+      WHERE user_id = ?1
+        AND folder_id NOT IN (SELECT id FROM folders WHERE user_id = ?1)`,
+  )
+    .bind(userId)
+    .run()
   return c.json({ ok: true })
 })
 
+
+/** 把文件夹的默认笔记设置补到其下「从未设置过」的笔记上。 */
+foldersRoutes.post('/:id/apply-note-settings', async (c) => {
+  const userId = c.get('userId')
+  const id = c.req.param('id')
+  const body = await readOptionalJson<{ includeDescendants?: boolean }>(
+    c,
+    JSON_BODY_LIMITS.small,
+    {},
+  )
+  const folder = await c.env.DB.prepare(
+    `SELECT id FROM folders WHERE id = ?1 AND user_id = ?2 AND deleted_at IS NULL`,
+  )
+    .bind(id, userId)
+    .first<{ id: string }>()
+  if (!folder) throw ApiError.notFound('Folder not found')
+
+  const settings = await loadFolderNoteFlags(c.env.DB, userId, id)
+  if (!settings || isFolderNoteSettingsEmpty(settings)) {
+    return c.json({ applied: 0, candidates: 0 })
+  }
+
+  // 子文件夹可能自己设了不同的值，所以扩展范围必须是显式选择。
+  const folderIds = body.includeDescendants
+    ? await collectSubtreeFolderIds(c.env.DB, userId, id)
+    : [id]
+  const marks = folderIds.map((_, index) => `?${index + 2}`).join(', ')
+  const { results } = await c.env.DB.prepare(
+    `SELECT id FROM notes
+      WHERE user_id = ?1 AND deleted_at IS NULL AND folder_id IN (${marks})`,
+  )
+    .bind(userId, ...folderIds)
+    .all<{ id: string }>()
+
+  const applied = await applyFolderDefaultsToNotes(c.env.DB, userId, settings, results.map((row) => row.id))
+  if (applied > 0) await broadcastCursor(c)
+  return c.json({ applied, candidates: results.length })
+})
+
+/** 返回该文件夹及其全部后代 id（含自身）。 */
+async function collectSubtreeFolderIds(
+  db: D1Database,
+  userId: string,
+  folderId: string,
+): Promise<string[]> {
+  const { results } = await db.prepare(
+    `WITH RECURSIVE subtree(id, depth) AS (
+       SELECT id, 1 FROM folders WHERE id = ?1 AND user_id = ?2 AND deleted_at IS NULL
+       UNION ALL
+       SELECT f.id, s.depth + 1 FROM folders f JOIN subtree s ON f.parent_id = s.id
+        WHERE f.user_id = ?2 AND f.deleted_at IS NULL AND s.depth < ?3
+     )
+     SELECT id FROM subtree`,
+  )
+    .bind(folderId, userId, LIMITS.folderDepthMax + 1)
+    .all<{ id: string }>()
+  return results.map((row) => row.id)
+}
+
+/** 校验 PATCH 传入的 noteSettings：`undefined` 保持、`null` 清除、非法类型直接报错。 */
+function parseFolderNoteSettingsPatch(input: {
+  summaryEnabled?: boolean | null
+  aiMode?: string | null
+  autoGenerate?: boolean | null
+  aiEnabled?: boolean | null
+  aiSearchEnabled?: boolean | null
+}): Partial<FolderNoteSettings> {
+  const patch: Partial<FolderNoteSettings> = {}
+  const flagKeys = ['summaryEnabled', 'autoGenerate', 'aiEnabled', 'aiSearchEnabled'] as const
+  for (const key of flagKeys) {
+    const value = input[key]
+    if (value === undefined) continue
+    if (value !== null && typeof value !== 'boolean') {
+      throw ApiError.badRequest(`${key} must be a boolean or null`)
+    }
+    patch[key] = value
+  }
+  if (input.aiMode !== undefined) {
+    if (input.aiMode !== null && input.aiMode !== 'inherit' && input.aiMode !== 'enabled' && input.aiMode !== 'disabled') {
+      throw ApiError.badRequest('aiMode must be inherit, enabled, disabled or null')
+    }
+    // 文件夹层没有「继承」的概念：inherit 等同于「不指定」。
+    patch.aiMode = input.aiMode === 'inherit' ? null : input.aiMode
+  }
+  return patch
+}
 
 async function loadFolder(db: D1Database, userId: string, id: string): Promise<Folder> {
   const row = await db
@@ -398,7 +531,7 @@ async function loadFolder(db: D1Database, userId: string, id: string): Promise<F
     .bind(id, userId)
     .first<FolderRow>()
   if (!row) throw ApiError.notFound('Folder not found')
-  return toFolder(row)
+  return attachFolderNoteSettings(toFolder(row), await loadAllFolderNoteSettings(db, userId))
 }
 
 interface FolderGraph {

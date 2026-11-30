@@ -20,6 +20,7 @@ import type {
   ExportAttachment,
   ExportBundle,
   Folder,
+  FolderNoteSettings,
   ImportResult,
   McpSettingsInfo,
   Note,
@@ -198,8 +199,19 @@ export function createDemoBackend(): DemoBackend {
       updatedAt: now,
       deletedAt: null,
     }
+    // 新建笔记套用文件夹默认设置（与真实后端一致：显式传参优先于文件夹默认）。
+    const folderSettings = base.folderId ? state.folders.get(base.folderId)?.noteSettings ?? null : null
     const created = refreshNote(base, content, typeof body.title === 'string' ? body.title : undefined)
     state.notes.set(created.id, created)
+    if (folderSettings) {
+      const explicit = body.noteSettings
+      const hasExplicit = explicit && typeof explicit === 'object'
+        && Object.values(explicit as Record<string, unknown>).some((value) => value !== undefined)
+      const merged = hasExplicit
+        ? demoMergeFolderNoteSettings(folderSettings, explicit)
+        : folderSettings
+      if (merged) state.summarySettings.set(created.id, demoNoteSettingsFromFolder(merged))
+    }
     state.cursor++
     return c.json(created, 201)
   })
@@ -539,6 +551,9 @@ export function createDemoBackend(): DemoBackend {
       parentId,
       icon: body.icon === null || typeof body.icon === 'string' ? body.icon : current.icon,
       color: 'color' in body ? organizerColorOrNull(body.color) : current.color,
+      noteSettings: 'noteSettings' in body
+        ? demoMergeFolderNoteSettings(current.noteSettings ?? null, body.noteSettings)
+        : current.noteSettings,
       updatedAt: Date.now(),
     }
     const shouldPlace = 'beforeId' in body || parentId !== current.parentId
@@ -569,6 +584,32 @@ export function createDemoBackend(): DemoBackend {
     state.cursor++
     return c.json(state.folders.get(updated.id)!)
   })
+  app.post('/api/folders/:id/apply-note-settings', async (c) => {
+    const folder = state.folders.get(c.req.param('id'))
+    if (!folder) return apiError(404, 'not_found', 'Folder not found')
+    const body = await jsonBody(c.req.raw)
+    const includeDescendants = body.includeDescendants === true
+    const settings = folder.noteSettings ?? null
+    if (!settings) return c.json({ applied: 0, candidates: 0 })
+
+    const ids = new Set<string>([folder.id])
+    if (includeDescendants) {
+      for (const id of folderDescendants(state, folder.id)) ids.add(id)
+    }
+    const notes = [...state.notes.values()].filter(
+      (note) => note.deletedAt === null && note.folderId !== null && ids.has(note.folderId),
+    )
+    let applied = 0
+    for (const note of notes) {
+      if (!state.summarySettings.has(note.id)) {
+        state.summarySettings.set(note.id, demoNoteSettingsFromFolder(settings))
+        applied += 1
+      }
+    }
+    state.cursor++
+    return c.json({ applied, candidates: notes.length })
+  })
+
   app.delete('/api/folders/:id', (c) => {
     const root = state.folders.get(c.req.param('id'))
     if (!root) return apiError(404, 'not_found', 'Folder not found')
@@ -1176,6 +1217,46 @@ function purgeNote(state: DemoState, id: string): void {
   state.versions.delete(id)
   state.shares.delete(id)
   state.cursor++
+}
+
+/** 文件夹设置合并：`undefined` 不变、`null` 清空；全部清空后不再保留对象。 */
+function demoMergeFolderNoteSettings(
+  current: FolderNoteSettings | null,
+  patch: unknown,
+): FolderNoteSettings | null {
+  const base: FolderNoteSettings = current ?? {
+    summaryEnabled: null,
+    aiMode: null,
+    autoGenerate: null,
+    aiEnabled: null,
+    aiSearchEnabled: null,
+  }
+  if (!patch || typeof patch !== 'object') return current
+  const raw = patch as Partial<FolderNoteSettings>
+  const flag = (key: 'summaryEnabled' | 'autoGenerate' | 'aiEnabled' | 'aiSearchEnabled') => {
+    const value = raw[key]
+    if (value === undefined) return base[key]
+    return value === null || typeof value === 'boolean' ? value : base[key]
+  }
+  const next: FolderNoteSettings = {
+    summaryEnabled: flag('summaryEnabled'),
+    aiMode: raw.aiMode === undefined ? base.aiMode : raw.aiMode === 'enabled' || raw.aiMode === 'disabled' ? raw.aiMode : null,
+    autoGenerate: flag('autoGenerate'),
+    aiEnabled: flag('aiEnabled'),
+    aiSearchEnabled: flag('aiSearchEnabled'),
+  }
+  const empty = next.summaryEnabled === null && next.aiMode === null && next.autoGenerate === null
+    && next.aiEnabled === null && next.aiSearchEnabled === null
+  return empty ? null : next
+}
+
+/** 文件夹默认值 → demo 的摘要设置（demo 只模拟摘要相关三项）。 */
+function demoNoteSettingsFromFolder(settings: FolderNoteSettings) {
+  return {
+    summaryEnabled: settings.summaryEnabled,
+    aiMode: settings.aiMode ?? ('inherit' as const),
+    autoGenerate: settings.autoGenerate,
+  }
 }
 
 function demoFolderSiblings(
