@@ -1,4 +1,5 @@
 import { LIMITS, mergeSettings } from '@shared/constants'
+import { computeEffectiveFolderSettings } from '@shared/folder-settings'
 import { computeSummaryPolicy, type SummaryPolicy } from '@shared/summary-policy'
 import type { AiSummaryNoteMode, Folder, FolderNoteSettings, NoteSummarySettings } from '@shared/types'
 import { getAiSummarySettings } from '../lib/instance-settings'
@@ -312,35 +313,8 @@ export async function resolveFolderNoteSettings(
   return null
 }
 
-/**
- * 给定文件夹树与各自设置，算出每个文件夹的生效值（纯函数，列表与同步共用）。
- */
-export function computeEffectiveFolderSettings(
-  folders: readonly { id: string; parentId: string | null }[],
-  own: Map<string, FolderNoteSettings>,
-): Map<string, FolderNoteSettings> {
-  const parents = new Map(folders.map((folder) => [folder.id, folder.parentId]))
-  const effective = new Map<string, FolderNoteSettings>()
-  const resolving = new Set<string>()
-  const resolve = (id: string): FolderNoteSettings | null => {
-    if (effective.has(id)) return effective.get(id)!
-    if (resolving.has(id)) return null
-    const ownSettings = own.get(id)
-    if (ownSettings) {
-      effective.set(id, ownSettings)
-      return ownSettings
-    }
-    const parentId = parents.get(id) ?? null
-    if (!parentId) return null
-    resolving.add(id)
-    const inherited = resolve(parentId)
-    resolving.delete(id)
-    if (inherited) effective.set(id, inherited)
-    return inherited
-  }
-  for (const folder of folders) resolve(folder.id)
-  return effective
-}
+/** 生效值解析见 `@shared/folder-settings`：前后端共用，避免口径分叉。 */
+export { computeEffectiveFolderSettings }
 
 /** 批量读取某用户的文件夹默认设置；列表与同步接口共用，避免两处口径不同。 */
 export async function loadAllFolderNoteSettings(
