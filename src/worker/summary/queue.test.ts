@@ -1,7 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import { drainSummaryQueue, enqueueSummary, hasQueuedSummary, SUMMARY_MAX_ATTEMPTS } from './queue'
 import { summarySourceHash } from './service'
-import { isSummaryDue, SUMMARY_QUIET_MS } from './quiet-window'
+import {
+  isSummaryDue,
+  SUMMARY_QUEUE_MAX_AGE_MS,
+  SUMMARY_QUIET_MS,
+} from './quiet-window'
 import type { Env } from '../env'
 
 interface Statement {
@@ -47,12 +51,15 @@ const AUTO_OFF = JSON.stringify({ aiSummary: { enabled: true, autoGenerate: fals
 const SHANGHAI_NOON = Date.parse('2026-11-21T04:00:00Z') // 12:00 本地
 
 describe('enqueueSummary', () => {
-  it('merges repeat edits into one row and resets the attempt counter', async () => {
+  it('merges repeat edits into one row without pushing the schedule later', async () => {
     const { db, statements } = fakeDb()
     await enqueueSummary(db, { userId: 'u1', noteId: 'n1', sourceHash: 'h1', settingsRaw: AUTO_ON })
     const insert = statements.find((entry) => entry.sql.includes('INSERT INTO note_summary_queue'))!
     expect(insert.sql).toContain('ON CONFLICT(note_id) DO UPDATE')
-    expect(insert.sql).toContain('attempts = 0')
+    // 排期取较早的一方：每轮重排不能把任务推到夜间窗口之外
+    expect(insert.sql).toContain('MIN(note_summary_queue.available_at')
+    // 失败计数只在正文指纹变化时清零，重复入队不得抹掉重试次数
+    expect(insert.sql).toContain('WHEN note_summary_queue.source_hash = excluded.source_hash')
     // available_at = 当前 + 静默期
     expect(insert.args[3]).toBe(insert.args[4] as number + SUMMARY_QUIET_MS)
   })
@@ -74,12 +81,21 @@ describe('drainSummaryQueue', () => {
   it('selects only pending tasks whose window has arrived', async () => {
     const { db, statements } = fakeDb([])
     await drainSummaryQueue({ DB: db, AI: { run: async () => ({}) } } as unknown as Env, 5, SHANGHAI_NOON)
-    const select = statements[0]!
+    const select = statements.find((entry) => entry.sql.includes('FROM note_summary_queue q'))!
     expect(select.sql).toContain("q.status = 'pending'")
     expect(select.sql).toContain('q.available_at <= ?1')
     expect(select.sql).toContain('lease_until')
     expect(select.args[0]).toBe(SHANGHAI_NOON)
     expect(select.args[1]).toBe(5)
+  })
+
+  it('recovers rows left running after their lease expired', async () => {
+    const { db, statements } = fakeDb([])
+    await drainSummaryQueue({ DB: db, AI: { run: async () => ({}) } } as unknown as Env, 5, SHANGHAI_NOON)
+    const recovery = statements[0]!
+    expect(recovery.sql).toContain("status = 'running'")
+    expect(recovery.sql).toContain('lease_until < ?1')
+    expect(recovery.args).toEqual([SHANGHAI_NOON, SHANGHAI_NOON])
   })
 
   it('leaves the task for tomorrow when the paragraph is outside the night window', () => {
@@ -107,6 +123,7 @@ describe('drainSummaryQueue', () => {
         user_id: 'u1',
         source_hash: hash,
         attempts: 0,
+        created_at: night - 3_600_000,
         settings: JSON.stringify({
           aiSummary: { enabled: true, autoGenerate: true },
           appearance: { timezone: 'Asia/Shanghai' },
@@ -122,6 +139,32 @@ describe('drainSummaryQueue', () => {
     expect(processed).toBe(0)
     expect(statements.some((entry) => entry.sql.includes("SET status = 'running'"))).toBe(false)
     expect(statements.some((entry) => entry.sql.includes('DELETE FROM note_summary_queue'))).toBe(true)
+  })
+
+  it('re-schedules a task queued for more than three days instead of running it', async () => {
+    const night = Date.parse('2026-11-20T18:00:00Z')
+    const { db, statements } = fakeDb(
+      [{
+        note_id: 'n1',
+        user_id: 'u1',
+        source_hash: 'h1',
+        attempts: 0,
+        created_at: night - SUMMARY_QUEUE_MAX_AGE_MS - 1,
+        settings: JSON.stringify({
+          aiSummary: { enabled: true, autoGenerate: true },
+          appearance: { timezone: 'Asia/Shanghai' },
+        }),
+        title: '标题',
+        content: '正文内容',
+        updated_at: night - 10 * 3_600_000,
+      }],
+      { enabled: true, allowAutoGenerate: true },
+    )
+    const processed = await drainSummaryQueue({ DB: db, AI: { run: async () => ({}) } } as unknown as Env, 5, night)
+    expect(processed).toBe(0)
+    // 不立刻补跑，而是按当前时间重新排期
+    expect(statements.some((entry) => entry.sql.includes('available_at = ?2'))).toBe(true)
+    expect(statements.some((entry) => entry.sql.includes("SET status = 'running'"))).toBe(false)
   })
 })
 
