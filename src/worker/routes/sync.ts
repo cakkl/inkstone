@@ -8,6 +8,7 @@ import { clampInt } from '../lib/request'
 import { requireAuth } from '../middleware/auth'
 import { attachNoteSummaries, loadNoteSummaryBundles } from '../summary/sync-rows'
 import { attachFolderNoteSettings, computeEffectiveFolderSettings, loadAllFolderNoteSettings } from '../summary/policy'
+import { sessionInfo } from '../lib/session-info'
 
 export const syncRoutes = new Hono<AppBindings>()
 
@@ -48,7 +49,18 @@ syncRoutes.get('/', requireAuth, async (c) => {
       hi,
     )
     const snapshotCursor = after ? Math.min(requestedSnapshot, hi) : hi
-    return c.json(await fullSnapshot(c.env.DB, userId, snapshotCursor, after))
+    const body = await fullSnapshot(c.env.DB, userId, snapshotCursor, after)
+    if (!after) {
+      // 首屏随后就会用到会话数据；只给「变了」的标志会逼客户端多打两个往返。
+      const user = c.get('user')
+      if (user) {
+        const info = await sessionInfo(c.env, user)
+        body.profile = info.user
+        body.site = info.site
+        body.settings = info.settings
+      }
+    }
+    return c.json(body)
   }
 
   if (since >= hi) {
@@ -261,9 +273,10 @@ async function fullSnapshot(
     hasMore,
     nextKey: hasMore ? pageNotes[pageNotes.length - 1]!.id : null,
     facetsFull: true,
-    settingsChanged: true,
-    profileChanged: true,
-    siteChanged: true,
+    // 续页不重复置标志：第一页已经给了推送数据或标志。
+    settingsChanged: !after,
+    profileChanged: !after,
+    siteChanged: !after,
     notes: attachNoteSummaries(pageNotes.map(toNoteSummary), bundles),
     folders: folders.results.map((row) => attachFolderNoteSettings(toFolder(row), folderSettings, effectiveFolderSettings)),
     tags: tags.results.map(toTag),

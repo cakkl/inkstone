@@ -1053,6 +1053,8 @@ export const ZH_CN_MESSAGES = {
     "folders.choose_parent": "选择上级文件夹",
     "folders.color": "颜色",
     "folders.delete_contents_move_up": "其中 {value0} 篇直属笔记和 {value1} 个直属子文件夹会向上移动一级；子文件夹里的笔记仍保留在原子文件夹中。",
+    "folders.delete_contents_move_up_with_trashed": "其中 {value0} 篇直属笔记和 {value1} 个直属子文件夹会向上移动一级，回收站里的 {value2} 篇笔记也会一起移到上一级；子文件夹里的笔记仍保留在原子文件夹中。",
+    "folders.delete_only_trashed_notes_move_up": "这个文件夹里只有回收站中的 {value0} 篇笔记，删除后它们会移到上一级，不会被删除。",
     "folders.icon": "图标",
     "folders.includes_subfolders": "包含所有子文件夹中的笔记",
     "folders.move_to": "移动到…",

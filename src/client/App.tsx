@@ -1,7 +1,7 @@
 import { lazy, Suspense, useEffect, useLayoutEffect, useState } from 'react'
 import { ConfirmHost } from './components/overlay'
 import { Toaster } from './components/feedback'
-import { Spinner } from './components/primitives'
+import { Spinner, Button } from './components/primitives'
 import { ErrorBoundary } from './components/ErrorBoundary'
 import { LoginPage } from './features/auth/LoginPage'
 import { dismissBootScreen } from './lib/boot'
@@ -21,15 +21,13 @@ export function App() {
   useLocale()
   const status = useSession((s) => s.status)
   const load = useSession((s) => s.load)
+  const [slowSession, setSlowSession] = useState(false)
   const [shareSlug] = useState(() => {
     const match = /^\/s\/([A-Za-z0-9_-]+)/.exec(location.pathname)
     return match?.[1] ?? null
   })
 
-  useEffect(() => {
-    if (shareSlug) return
-    void load()
-  }, [load, shareSlug])
+  // 会话加载由 main.tsx 在渲染前发起；这里不再调一次，否则瞬时失败会立刻补发第二个请求。
 
   useLayoutEffect(() => {
     performance.mark('inkstone:app-mounted')
@@ -42,18 +40,39 @@ export function App() {
   }, [])
 
   useEffect(() => {
-    if (!shareSlug && status !== 'loading') requestOfflineWarmup()
+    // 只预热已登录场景：登录页与断网失败态不需要拉 7.6 MB。
+    if (!shareSlug && status === 'authed') requestOfflineWarmup()
   }, [shareSlug, status])
 
   useEffect(() => {
-    if (shareSlug || status === 'anonymous') dismissBootScreen()
+    if (shareSlug || status === 'anonymous' || status === 'unavailable') dismissBootScreen()
   }, [status, shareSlug])
 
   useEffect(() => {
-    if (shareSlug) return
-    const timer = window.setTimeout(() => dismissBootScreen(), 8000)
+    if (shareSlug || status !== 'loading') {
+      setSlowSession(false)
+      return
+    }
+    // 会话迟迟没有结果时别一直盖着启动图：2 秒后露出可重试界面。
+    const timer = window.setTimeout(() => {
+      setSlowSession(true)
+      dismissBootScreen()
+    }, 2000)
     return () => window.clearTimeout(timer)
-  }, [shareSlug])
+  }, [shareSlug, status])
+
+  useEffect(() => {
+    if (shareSlug || status !== 'unavailable') return
+    // 只借用现成的浏览器事件重试，不新增定时器。
+    const retry = () => { void load() }
+    const onVisible = () => { if (!document.hidden) retry() }
+    window.addEventListener('online', retry)
+    document.addEventListener('visibilitychange', onVisible)
+    return () => {
+      window.removeEventListener('online', retry)
+      document.removeEventListener('visibilitychange', onVisible)
+    }
+  }, [shareSlug, status, load])
 
   if (shareSlug) {
     return (
@@ -71,7 +90,12 @@ export function App() {
   return (
     <>
       <ErrorBoundary>
-        {status === 'loading' && <div className="h-full" />}
+        {status === 'loading' && (slowSession
+          ? <LoadingScreen onRetry={() => { void load() }} message={t('common.loading')} />
+          : <div className="h-full" />)}
+        {status === 'unavailable' && (
+          <LoadingScreen onRetry={() => { void load() }} message={t('session.could_not_connect_to_the_server')} />
+        )}
         {status === 'anonymous' && <LoginPage />}
         {status === 'authed' && (
           <Suspense fallback={<PageFallback />}>
@@ -82,6 +106,18 @@ export function App() {
       <Toaster />
       <ConfirmHost />
     </>
+  )
+}
+
+function LoadingScreen({ onRetry, message }: { onRetry: () => void; message: string }) {
+  return (
+    <div className="flex h-full flex-col items-center justify-center gap-3 bg-[var(--bg-base)] px-6 text-center">
+      <Spinner size={18} />
+      <div className="max-w-[36ch] text-[12.5px] leading-relaxed text-[var(--text-tertiary)]">
+        {message}
+      </div>
+      <Button size="sm" variant="secondary" onClick={onRetry}>{t("common.retry")}</Button>
+    </div>
   )
 }
 

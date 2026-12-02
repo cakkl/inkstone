@@ -11,7 +11,7 @@ import { Menu, Tooltip, confirm, useContextMenu, type MenuItem } from '../../com
 import { switchThemeWithTransition, useUi } from '../../store/ui';
 import { useSession } from '../../store/session';
 import { createContextualNote, useFolderTree, useNavigationCounts, useNotes, type FolderNode } from '../../store/notes';
-import { folderDescendantIds, folderPath, folderPathLabel, openFolderView } from '../../lib/folders';
+import { countFolderDirectNotes, folderDeleteDescription, folderDescendantIds, folderPath, folderPathLabel, openFolderView } from '../../lib/folders';
 import { FolderAppearance, FolderPicker } from '../folders/FolderPicker';
 import { FolderNoteSettings } from '../folders/FolderNoteSettings';
 import { TagAppearance } from '../tags/TagAppearance';
@@ -443,7 +443,6 @@ function FolderRow({ node, notesByFolder, mobile, canOpenToSide, siblings, index
     const patchFolder = useNotes((s) => s.patchFolder);
     const deleteFolder = useNotes((s) => s.deleteFolder);
     const patchNote = useNotes((s) => s.patchNote);
-    const directNoteCount = useNotes((s) => Object.values(s.notes ?? {}).filter((note) => note.folderId === node.id).length);
     const [dropState, setDropState] = useDropState<'none' | 'before' | 'inside' | 'after'>('none');
     const menu = useContextMenu();
     const buttonRef = useRef<HTMLDivElement>(null);
@@ -492,11 +491,11 @@ function FolderRow({ node, notesByFolder, mobile, canOpenToSide, siblings, index
             return;
         removingRef.current = true;
         try {
-            const hasContent = directNoteCount > 0 || hasChildren;
+            // 删除时才统计：避免每行文件夹每次渲染都扫一遍笔记。
+            const { active, trashed } = countFolderDirectNotes(useNotes.getState().notes ?? {}, node.id);
             const ok = await confirm({
                 title: t("sidebar.delete_folder_value0", { value0: node.name }),
-                description: hasContent
-                    ? t("folders.delete_contents_move_up", { value0: directNoteCount, value1: node.children.length }) : t("sidebar.this_folder_is_empty"),
+                description: folderDeleteDescription(active, trashed, node.children.length),
                 confirmLabel: t("common.delete"),
                 tone: 'danger',
             });

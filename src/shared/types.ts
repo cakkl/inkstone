@@ -484,6 +484,13 @@ export interface SyncResponse {
   settingsChanged: boolean
   profileChanged?: boolean
   siteChanged?: boolean
+  /**
+   * 全量快照第一页随带会话数据，客户端不必再请求 /api/settings 与 /api/auth/session。
+   * 旧客户端忽略这些字段，仍按三个 *Changed 标志各自拉取。
+   */
+  profile?: PublicUser | null
+  site?: SiteInfo | null
+  settings?: UserSettings | null
   notes: NoteSummary[]
   folders: Folder[]
   tags: Tag[]

@@ -5,6 +5,7 @@ const mocks = vi.hoisted(() => ({
   queue: [] as any[], folders: [] as any[], patches: [] as any[],
   get: vi.fn(), patch: vi.fn(), create: vi.fn(), remove: vi.fn(), restore: vi.fn(), sync: vi.fn(),
   folderCreate: vi.fn(), folderPatch: vi.fn(), folderRemove: vi.fn(),
+  session: vi.fn(), settingsGet: vi.fn(),
 }))
 vi.mock('../lib/db', () => ({
   SHELL_VERSION: 2,
@@ -52,14 +53,16 @@ vi.mock('../lib/db', () => ({
     },
     advanceOutboxDependents: vi.fn(async () => {}), markOutboxFailure: vi.fn(async () => {}),
     withOutboxReplayLock: async (_owner: string, task: () => Promise<void>) => { await task(); return true },
+    saveSession: vi.fn(async () => {}),
   }, publishBroadcast: vi.fn(),
 }))
 vi.mock('../lib/api', async () => {
   const actual = await vi.importActual<any>('../lib/api')
-  return { ...actual, api: { ...actual.api, sync: mocks.sync, notes: { get: mocks.get, patch: mocks.patch, create: mocks.create, remove: mocks.remove, restore: mocks.restore }, folders: { create: mocks.folderCreate, patch: mocks.folderPatch, remove: mocks.folderRemove } } }
+  return { ...actual, api: { ...actual.api, session: mocks.session, settings: { ...actual.api.settings, get: mocks.settingsGet }, sync: mocks.sync, notes: { get: mocks.get, patch: mocks.patch, create: mocks.create, remove: mocks.remove, restore: mocks.restore }, folders: { create: mocks.folderCreate, patch: mocks.folderPatch, remove: mocks.folderRemove } } }
 })
 import { useNotes } from './notes'
 import { prefetchRecentContents } from './notes'
+import { useSession } from './session'
 import { useUi } from './ui'
 import { ApiError } from '../lib/api'
 
@@ -83,6 +86,7 @@ beforeEach(() => {
   mocks.folderCreate.mockReset(); mocks.folderPatch.mockReset(); mocks.folderRemove.mockReset();
   mocks.remove.mockReset(); mocks.restore.mockReset()
   mocks.sync.mockReset()
+  mocks.session.mockReset(); mocks.settingsGet.mockReset()
   mocks.sync.mockRejectedValue(new Error('sync is unavailable in this test'))
   mocks.get.mockResolvedValue({ ...note })
   useNotes.setState({ notes: { [note.id]: note }, contents: { [note.id]: note.content },
@@ -102,6 +106,36 @@ it('keeps the loaded content revision until remote content arrives', async () =>
   resolve(remote)
   await vi.waitFor(() => expect(useNotes.getState().contents[note.id]).toBe('remote edit'))
   expect(useNotes.getState().notes[note.id].rev).toBe(2)
+})
+
+it('keeps typing made while the create request is in flight', async () => {
+  // 草稿态下打字不进 dirty，服务器返回的旧快照会把本地内容覆盖（快速打 123456 只剩 1）。
+  mocks.sync.mockResolvedValue({ ...sync(note), notes: [] })
+  let resolveCreate!: (value: Note) => void
+  mocks.create.mockImplementation(() => new Promise<Note>((done) => { resolveCreate = done }))
+  mocks.patch.mockImplementation(async (id: string, patch: Record<string, unknown>) => ({
+    ...note, id, ...patch, rev: 2,
+  }))
+
+  const id = (await useNotes.getState().createNote({ open: false }))!
+  expect(useNotes.getState().drafts.has(id)).toBe(true)
+
+  useNotes.getState().editContent(id, '1')
+  useNotes.getState().editContent(id, '123456')
+  expect(useNotes.getState().contents[id]).toBe('123456')
+
+  // 服务器只收到了第一个字
+  resolveCreate({ ...note, id, title: '', content: '1', rev: 1 })
+  // fake timers 下 setTimeout 不会自己走，手动抽干微任务即可。
+  for (let i = 0; i < 10; i += 1) await Promise.resolve()
+
+  expect(useNotes.getState().contents[id]).toBe('123456')
+
+  await useNotes.getState().flush({ immediate: true })
+  const patched = mocks.patch.mock.calls.at(-1)
+  expect(patched?.[0]).toBe(id)
+  expect(patched?.[1]).toMatchObject({ content: '123456' })
+  vi.clearAllTimers()
 })
 
 it('saves conflicting local edits as a copy without retrying over the server note', async () => {
@@ -479,4 +513,56 @@ it('keeps local summary fields when a write response omits them', async () => {
 
   expect(useNotes.getState().notes[note.id].summarySettings).toEqual(stored.summarySettings)
   expect(useNotes.getState().notes[note.id].summary?.text).toBe('saved text')
+})
+
+it('adopts the session pushed with a full snapshot instead of refetching it', () => {
+  vi.stubGlobal('matchMedia', (query: string) => ({
+    matches: false, media: query, onchange: null,
+    addListener() {}, removeListener() {},
+    addEventListener() {}, removeEventListener() {},
+    dispatchEvent: () => false,
+  }))
+  useSession.setState({ status: 'loading', user: null, site: null })
+  useNotes.getState().applySync({
+    ...sync(note),
+    notes: [],
+    full: true,
+    settingsChanged: true,
+    profileChanged: true,
+    siteChanged: true,
+    profile: {
+      id: 'user-1', login: 'admin', username: 'admin', name: 'Admin',
+      avatarUrl: '', role: 'owner', createdAt: 1,
+    },
+    site: {
+      name: 'Inkstone', initialized: true, registrationOpen: false,
+      r2Enabled: false, kvEnabled: false, attachmentStorage: 'none',
+      realtimeEnabled: false, version: '0.8.0',
+      aiSummary: { enabled: true, allowAutoGenerate: false },
+    },
+    settings: { editor: { fontSize: 18 } },
+  } as unknown as SyncResponse)
+
+  const session = useSession.getState()
+  expect(session.status).toBe('authed')
+  expect(session.user?.id).toBe('user-1')
+  expect(session.settings.editor.fontSize).toBe(18)
+  // 关键：不再为 settings / profile / site 各发一次请求。
+  expect(mocks.settingsGet).not.toHaveBeenCalled()
+  expect(mocks.session).not.toHaveBeenCalled()
+  useSession.setState({ status: 'loading', user: null, site: null })
+  vi.unstubAllGlobals()
+})
+
+it('still refetches settings when an older server sends only the flags', () => {
+  mocks.settingsGet.mockResolvedValue({ editor: { fontSize: 19 } })
+  useNotes.getState().applySync({
+    ...sync(note),
+    notes: [],
+    settingsChanged: true,
+    profileChanged: false,
+    siteChanged: false,
+  })
+  expect(mocks.settingsGet).toHaveBeenCalledTimes(1)
+  expect(mocks.session).not.toHaveBeenCalled()
 })

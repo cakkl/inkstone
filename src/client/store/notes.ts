@@ -358,10 +358,18 @@ export const useNotes = create<NotesState>((set, get) => ({
     applySync(payload) {
         if (payload.full && !payload.hasMore)
             lastFullSyncAt = Date.now();
-        if (payload.settingsChanged)
-            void useSession.getState().refreshSettings().catch(() => { });
-        if (payload.profileChanged || payload.siteChanged)
-            void useSession.getState().refresh().catch(() => { });
+        // 快照第一页已带设置 / 资料 / 站点，直接用；旧服务端没有时退回按标志拉取。
+        const pushedSession = payload.profile && payload.site && payload.settings
+            ? { user: payload.profile, site: payload.site, settings: payload.settings }
+            : null;
+        if (pushedSession)
+            useSession.getState().applyPushedSession(pushedSession);
+        else {
+            if (payload.settingsChanged)
+                void useSession.getState().refreshSettings().catch(() => { });
+            if (payload.profileChanged || payload.siteChanged)
+                void useSession.getState().refresh().catch(() => { });
+        }
         const deletionIds = payload.deletions
             .filter((item) => item.entity === 'note')
             .map((item) => item.id);
@@ -2212,6 +2220,10 @@ async function materializeDraft(id: string, set: SetNotesState, get: () => Notes
     pendingNoteCreates.set(id, request);
     try {
         const note = await request;
+        // 请求在飞时用户可能继续输入：草稿态不进 dirty，adoptNote 会用服务器那份旧快照
+        // 覆盖本地内容（快速打 123456 只剩 1）。先记下最新值，采纳后再补一次写。
+        const latestContent = get().contents[id];
+        const latestTitle = get().notes[id]?.title;
         adoptNote(note, set, get);
         clearDraft(id, set, get);
         const patch: DraftPatch = {
@@ -2221,9 +2233,10 @@ async function materializeDraft(id: string, set: SetNotesState, get: () => Notes
         };
         if (Object.keys(patch).length)
             await get().patchNote(id, patch);
-        const latestContent = get().contents[id];
-        if (latestContent !== undefined && (latestContent !== content || get().notes[id]?.title !== summary.title))
-            stageNoteTextWrite(id, latestContent, get().notes[id]?.title, set, get);
+        const contentAdvanced = latestContent !== undefined && latestContent !== content;
+        const titleAdvanced = latestTitle !== undefined && latestTitle !== summary.title;
+        if (latestContent !== undefined && (contentAdvanced || titleAdvanced))
+            stageNoteTextWrite(id, latestContent, latestTitle, set, get);
     }
     catch (err) {
         toastError(err, t("notes.could_not_create_note"));
