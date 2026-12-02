@@ -29,7 +29,7 @@ const CORE_LAZY_MODULES = [
 ] as const
 
 /** 缓存协议版本：缓存键或 SW 缓存语义变化时提升，内容变化靠 buildId。 */
-const PWA_CACHE_SCHEMA_VERSION = 'offline-shell-root-v2'
+const PWA_CACHE_SCHEMA_VERSION = 'offline-shell-root-v3'
 
 // `/index.html` 会被 Assets 重定向到 `/`，预缓存与导航回退都必须用后者。
 const toRuntimeUrl = (fileName: string): string => (fileName === 'index.html' ? '/' : `/${fileName}`)
@@ -151,6 +151,8 @@ function serviceWorkerSource(buildId: string, coreUrls: string[], allUrls: strin
 	const FILE_PATH_RE = new RegExp(${JSON.stringify('^/api/files/[0-9a-hjkmnp-tv-z]{26}$')})
 	const MAX_CACHED_FILES = 240
 	const MAX_CACHED_FILE_BYTES = 8 * 1024 * 1024
+	const SHELL_REVALIDATE_TIMEOUT_MS = 8000
+	const FIRST_LOAD_TIMEOUT_MS = 8000
 let warmPromise = null
 self.addEventListener('install', (event) => {
   event.waitUntil((async () => {
@@ -203,14 +205,24 @@ self.addEventListener('fetch', (event) => {
   if (request.mode === 'navigate') {
     event.respondWith((async () => {
       const shell = await caches.open(SHELL_CACHE)
+      const cached = await shell.match('/')
+      if (cached) {
+        // 有缓存就直接给，网络只在后台校准；边缘变慢时不阻塞首屏。
+        revalidateShell(request)
+        if (await shellIsServableFromCache(shell, await cached.clone().text()))
+          return cached
+      }
+      // 缓存缺失或已失效：只能走网络，但要有上限，别挂到浏览器自己超时。
       try {
-        const response = await fetch(request)
-        if (!response.redirected && response.type !== 'opaqueredirect')
+        const response = await fetch(request, { signal: AbortSignal.timeout(FIRST_LOAD_TIMEOUT_MS) })
+        if (isHtmlShell(response)) {
+          void storeShellHtml(response.clone())
           return response
+        }
       } catch {
       }
-      const cached = await shell.match('/')
-      if (cached) return cached
+      const fallback = await shell.match('/')
+      if (fallback) return fallback
       return new Response('Inkstone is not available offline.', {
         status: 503,
         headers: { 'Content-Type': 'text/plain; charset=utf-8' },
@@ -234,6 +246,75 @@ self.addEventListener('fetch', (event) => {
     }
   })())
 })
+
+function isHtmlShell(response) {
+  if (!response.ok || response.redirected || response.type === 'opaqueredirect') return false
+  return (response.headers.get('content-type') || '').toLowerCase().includes('text/html')
+}
+
+function shellAssetPaths(html) {
+  const paths = []
+  // 用 [/] 而不是 \/：模板字符串里 \/ 会被吃成一个 /，正则会提前结束。
+  const pattern = /(?:src|href)=["']([/]assets[/][^"'#?]+)["']/g
+  let match
+  while ((match = pattern.exec(html))) paths.push(match[1])
+  return paths
+}
+
+/**
+ * 读缓存时的判定：只要入口脚本在缓存里就能用。
+ * 不能要求全部 /assets 就绪——核心预缓存里少一个 modulepreload（弱网下超时被跳过），
+ * 就会让每次导航都退回网络，缓存优先完全失效（实测 2026-12-02）。
+ * 旧构建的 HTML 不会被当成外壳：activate 会删掉旧 shell 缓存，根路径只存在于当前 build 的缓存里。
+ */
+async function shellIsServableFromCache(shell, html) {
+  const entry = /src=["']([/]assets[/]index-[^"']+\.js)["']/.exec(html)
+  if (!entry) return false
+  return Boolean(await shell.match(entry[1]))
+}
+
+/** 写入新 HTML 时仍要求全部 /assets 就绪，避免「新 HTML 配旧资源」。 */
+async function allShellAssetsCached(shell, paths) {
+  if (!paths.length) return false
+  const assets = await caches.open(ASSET_CACHE)
+  for (const path of paths) {
+    if (await shell.match(path)) continue
+    if (await assets.match(path, { ignoreSearch: true })) continue
+    return false
+  }
+  return true
+}
+
+async function storeShellHtml(response) {
+  try {
+    const html = await response.text()
+    const shell = await caches.open(SHELL_CACHE)
+    if (!(await allShellAssetsCached(shell, shellAssetPaths(html)))) return
+    const cached = await shell.match('/')
+    if (cached && (await cached.text()) === html) return
+    const headers = new Headers(response.headers)
+    for (const name of ['content-length', 'content-encoding', 'transfer-encoding', 'etag', 'last-modified'])
+      headers.delete(name)
+    await shell.put('/', new Response(html, { status: 200, headers }))
+  } catch {
+  }
+}
+
+/**
+ * 后台校准：只写缓存，不参与本次响应，失败静默。
+ * 站点换了构建时新 HTML 的 /assets 不在缓存里，会直接放弃——
+ * 外壳升级交给现有的 SW 更新流程（新 BUILD_ID + 更新提示）。
+ */
+function revalidateShell(request) {
+  fetch(request.url, {
+    cache: 'no-cache',
+    credentials: 'same-origin',
+    redirect: 'follow',
+    signal: AbortSignal.timeout(SHELL_REVALIDATE_TIMEOUT_MS),
+  })
+    .then((response) => (isHtmlShell(response) ? storeShellHtml(response) : undefined))
+    .catch(() => {})
+}
 
 async function cacheCoreResources() {
   const shell = await caches.open(SHELL_CACHE)
