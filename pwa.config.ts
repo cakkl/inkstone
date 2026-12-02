@@ -23,7 +23,6 @@ const PUBLIC_ASSETS = [...CORE_PUBLIC_ASSETS, ...OPTIONAL_PUBLIC_ASSETS] as cons
 const CORE_LAZY_MODULES = [
   '/src/client/App.tsx',
   '/src/client/features/shell/AppShell.tsx',
-  '/src/client/features/workspace/Workspace.tsx',
   '/src/shared/locales/en-US.ts',
   '/src/shared/locales/zh-CN.ts',
 ] as const
@@ -236,7 +235,8 @@ self.addEventListener('fetch', (event) => {
     if (cached) return cached
     try {
       const response = await fetch(request)
-      if (response.ok && OPTIONAL_URL_SET.has(url.pathname)) {
+      // 同源 /assets 带 hash、不可变：用过就落盘，离线缓存随之自然补齐。
+      if (response.ok && (OPTIONAL_URL_SET.has(url.pathname) || url.pathname.startsWith('/assets/'))) {
         const assets = await caches.open(ASSET_CACHE)
         await assets.put(url.pathname, response.clone())
       }

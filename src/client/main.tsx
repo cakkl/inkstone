@@ -17,9 +17,8 @@ async function start(): Promise<void> {
   }
 
   const sharePage = location.pathname.startsWith('/s/')
-  if (!sharePage)
-    void import('./features/shell/AppShell')
 
+  // 外壳不在这里预取：未登录时它连带 notes/overlay（约 116 KB）用不上；改由拿到缓存会话后触发。
   const [{ App }, i18n, session] = await Promise.all([
     import('./App'),
     import('./lib/i18n'),

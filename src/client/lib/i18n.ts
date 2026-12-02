@@ -58,12 +58,14 @@ async function ensureLocaleLoaded(target: AppLocale): Promise<void> {
 export async function initI18n(): Promise<void> {
     if (initPromise) return initPromise;
     initPromise = (async () => {
-        await ensureLocaleLoaded('en-US');
-        if (locale !== 'en-US') await ensureLocaleLoaded(locale);
-        // Preload the other locale in background for instant switching, but don't block init
-        const other: AppLocale = locale === 'en-US' ? 'zh-CN' : 'en-US';
-        if (!loadedLocales.has(other)) void ensureLocaleLoaded(other);
+        // 首帧只等当前语言；en-US 只在缺键兜底与服务端英文消息反查时用到，空闲再补。
+        await ensureLocaleLoaded(locale);
         applyLocaleToDom();
+        const rest: AppLocale[] = locale === 'en-US' ? ['zh-CN'] : ['en-US'];
+        const idle = (window as Window & { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number }).requestIdleCallback;
+        const load = () => { for (const target of rest) void ensureLocaleLoaded(target); };
+        if (idle) idle(load, { timeout: 8_000 });
+        else window.setTimeout(load, 4_000);
     })();
     return initPromise;
 }

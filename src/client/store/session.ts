@@ -425,8 +425,11 @@ async function runLoad(
   const cached = await localDb.loadSession()
   if (sequence !== sessionRequestSequence)
     return
-  if (cached?.user)
+  if (cached?.user) {
     adopt(cached, set)
+    // 与下面的会话请求并行拉外壳；未登录不发。
+    void import('../features/shell/AppShell').catch(() => {})
+  }
   try {
     const info = await api.session()
     if (sequence !== sessionRequestSequence) return
