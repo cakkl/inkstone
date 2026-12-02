@@ -8,7 +8,8 @@ import { detectedTimezone, shouldUpdateTimezone } from '../lib/timezone'
 import { applyThemeToDom, useUi } from './ui'
 
 interface SessionState {
-  status: 'loading' | 'anonymous' | 'authed'
+  /** 没有可用缓存且连不上服务端：给可重试界面，不伪装成未登录。 */
+  status: 'loading' | 'anonymous' | 'authed' | 'unavailable'
   user: PublicUser | null
   site: SiteInfo | null
   settings: UserSettings
@@ -20,6 +21,8 @@ interface SessionState {
   passwordRegister: (username: string, password: string) => Promise<void>
   refresh: () => Promise<void>
   refreshSettings: () => Promise<void>
+  /** 全量快照里带下来的设置 / 资料 / 站点，直接采用，不再单独请求。 */
+  applyPushedSession: (info: SessionInfo) => void
   updateProfile: (patch: { name?: string; avatarUrl?: string }) => Promise<PublicUser>
   updateRegistration: (enabled: boolean, password: string) => Promise<void>
   logout: () => Promise<void>
@@ -119,6 +122,11 @@ export const useSession = create<SessionState>((set, get) => ({
     await persistSession(info)
     if (sequence !== sessionRequestSequence) return
     adopt(info, set)
+  },
+
+  applyPushedSession(info) {
+    adopt(info, set)
+    void persistSession(info).catch(() => {})
   },
 
   async refreshSettings() {
@@ -429,12 +437,17 @@ async function runLoad(
       await persistSession(info)
   } catch (err) {
     if (sequence !== sessionRequestSequence) return
-    if (err instanceof ApiError && err.isOffline && get().status === 'authed')
+    // 会话确实失效才回登录页。
+    if (err instanceof ApiError && err.isAuth) {
+      void localDb.clearSession()
+      set({ status: 'anonymous', user: null, authError: null })
       return
-    set({
-      status: 'anonymous',
-      authError: err instanceof ApiError ? err.message : t("session.could_not_connect_to_the_server"),
-    })
+    }
+    // 有缓存会话时，瞬时失败只是「还没对齐」：保持可用，等 online / 可见性 / WS 重连再试。
+    if (get().status === 'authed') return
+    // 没缓存又连不上：可重试的失败态。文案在渲染时翻译——请求可能早于 i18n 加载而失败。
+    console.warn('[inkstone] session load failed:', err)
+    set({ status: 'unavailable', authError: null })
   }
 }
 

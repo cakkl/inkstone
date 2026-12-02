@@ -67,12 +67,22 @@ describe('session load', () => {
     expect(useSession.getState().authError).toBeNull()
   })
 
-  it('falls back to the login screen when there is no cache and the server fails', async () => {
+  it('offers a retry screen instead of the login form when there is no cache and the server is unreachable', async () => {
     mocks.loadSession.mockResolvedValue(null)
     mocks.session.mockRejectedValue(new ApiError(0, 'offline', 'no network'))
     await useSession.getState().load()
+    expect(useSession.getState().status).toBe('unavailable')
+    // 文案在渲染时翻译：请求可能在 i18n 就绪前失败，存在状态里会只剩键名。
+    expect(useSession.getState().authError).toBeNull()
+  })
+
+  it('drops the cached session only when the server rejects it', async () => {
+    mocks.loadSession.mockResolvedValue(cachedInfo)
+    mocks.session.mockRejectedValue(new ApiError(401, 'unauthenticated', 'expired'))
+    await useSession.getState().load()
     expect(useSession.getState().status).toBe('anonymous')
-    expect(useSession.getState().authError).toBeTruthy()
+    expect(useSession.getState().user).toBeNull()
+    expect(mocks.clearSession).toHaveBeenCalled()
   })
 
   it('drops the cached session when the server reports nobody signed in', async () => {
