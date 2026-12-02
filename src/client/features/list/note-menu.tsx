@@ -7,7 +7,6 @@ import { t, useLocale } from '../../lib/i18n';
 import { confirm, type MenuItem } from '../../components/overlay';
 import { useNotes } from '../../store/notes';
 import { useUi } from '../../store/ui';
-import { exportNote as runNoteExport } from '../../lib/export-note';
 
 export interface NoteMenuActions {
     copy: (kind: 'title' | 'id' | 'link') => void;
@@ -53,6 +52,8 @@ export function useNoteMenuHandlers(note: NoteSummary, options: {
                 return;
             }
         }
+        // 导出模块按需加载：它只在点菜单时需要，静态引入会把压缩/导出代码带进首屏。
+        const { exportNote: runNoteExport } = await import('../../lib/export-note');
         await runNoteExport(format, { title: note.title, content }, locale);
     };
     const purge = async () => {

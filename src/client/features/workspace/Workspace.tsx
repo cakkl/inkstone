@@ -17,7 +17,6 @@ import { EditorSkeleton, Empty } from '../../components/feedback';
 import { DeferredCodeEditor } from '../../editor/CodeEditor';
 import { insertFiles } from '../../editor/paste';
 import { optimizeImageFile } from '../../lib/image';
-import { exportNote as runNoteExport } from '../../lib/export-note';
 import { Preview } from '../preview/Preview';
 import { Outline } from '../preview/Outline';
 import { SplitResizer } from '../shell/Resizer';
@@ -213,14 +212,22 @@ export function Workspace({ onMobileBack, pane = 'active', grouped = false, }: {
             const next = container.getBoundingClientRect().width;
             setContainerWidth((current) => Math.abs(current - next) < 0.5 ? current : next);
         };
-        measure();
+        // 延到下一帧再量：提交阶段读布局会强制同步布局，把首帧顶长。
+        // 宽度未就绪时下面已有 calc 兑底，所以首帧不会错位。
+        const frame = window.requestAnimationFrame(measure);
         if (typeof ResizeObserver === 'undefined') {
             window.addEventListener('resize', measure);
-            return () => window.removeEventListener('resize', measure);
+            return () => {
+                window.cancelAnimationFrame(frame);
+                window.removeEventListener('resize', measure);
+            };
         }
         const observer = new ResizeObserver(measure);
         observer.observe(container);
-        return () => observer.disconnect();
+        return () => {
+            window.cancelAnimationFrame(frame);
+            observer.disconnect();
+        };
     }, [loaded, note?.id]);
     const setEditorLayout = (next: EditorLayout) => {
         if (grouped && pane !== 'active') {
@@ -364,6 +371,8 @@ export function Workspace({ onMobileBack, pane = 'active', grouped = false, }: {
         setExportMenuOpen(false);
         if (!note)
             return;
+        // 导出只在点菜单时需要；静态 import 会让 68 KB 的导出/压缩代码进入启动路径。
+        const { exportNote: runNoteExport } = await import('../../lib/export-note');
         await runNoteExport(format, { title: note.title, content }, locale);
     };
     const exportMenuItems: MenuItem[] = [
