@@ -8,7 +8,9 @@ compatibility_flags = ["nodejs_compat", "global_fetch_strictly_public"]
 # 前提：自定义域名已在 Dashboard 的 Custom Domains 里绑定并生效。
 # ⚠️ 顶层键必须写在任何表头之前，否则会被当成 [vars] 的成员。
 workers_dev = false
-preview_urls = false
+# Preview / Version URL 的开关。DO Worker 不生成 Version URL，但 Preview 的
+# `<preview 名>-inkstone.<子域>.workers.dev` 需要它才能访问。
+preview_urls = true
 
 # 线上异常栈指回 src/ 的原始文件与行号（否则只能看到打包后的位置）。
 upload_source_maps = true
@@ -84,3 +86,38 @@ head_sampling_rate = 0.1
 
 [observability.issues]
 enabled = true
+
+# ── Worker Previews（分支验收用）──────────────────────────────────────────
+# 迁移是运行时自动执行的（src/worker/db/schema.ts），所以预览库一旦与生产共用，
+# 打开预览就会把未合并的表结构写进生产库。这里全部指向独立的预览资源。
+# DO 不需要写命名空间：平台为每个 Preview 自动分配独立的命名空间与存储。
+# 定时任务不会在 Preview 上触发，因此不要把 [triggers] 复制进来。
+[[previews.d1_databases]]
+binding = "DB"
+database_name = "inkstone-db-preview"
+database_id = "75956687-d8c7-4a3f-8fb5-f634bc7045c8"
+
+[[previews.r2_buckets]]
+binding = "FILES"
+bucket_name = "inkstone-files-preview"
+
+[[previews.kv_namespaces]]
+binding = "OAUTH_KV"
+id = "9adbe9dd8d134ad9b7b548829079754f"
+
+# 代码读 env.SYNC_HUB / env.CREDENTIAL_VAULT，不在这里声明会得到 1101。
+[[previews.durable_objects.bindings]]
+name = "SYNC_HUB"
+class_name = "SyncHub"
+
+[[previews.durable_objects.bindings]]
+name = "CREDENTIAL_VAULT"
+class_name = "CredentialVault"
+
+# 代码读 env.AI
+[previews.ai]
+binding = "AI"
+
+# vars 不会被继承，需要单独给 Preview 的值
+[previews.vars]
+APP_NAME = "Inkstone"

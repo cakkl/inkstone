@@ -25,6 +25,8 @@
     "build:kv": "tsc -b && vite build --mode kv",
     "build:demo": "tsc -b && vite build --mode demo",
     "preview": "npm run build && vite preview",
+    "preview:deploy": "npm run build && npx wrangler preview --config dist/inkstone/wrangler.json --name preview",
+    "preview:delete": "npx wrangler preview delete --config dist/inkstone/wrangler.json --name preview --skip-confirmation",
     "deploy": "npm run build && npx wrangler deploy --config dist/inkstone/wrangler.json",
     "deploy:kv": "npm run build:kv && npx wrangler deploy --config dist/inkstone/wrangler.json",
     "deploy:check": "npm run build && npx wrangler deploy --dry-run --config dist/inkstone/wrangler.json",
