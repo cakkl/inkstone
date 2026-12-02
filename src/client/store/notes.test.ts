@@ -5,6 +5,7 @@ const mocks = vi.hoisted(() => ({
   queue: [] as any[], folders: [] as any[], patches: [] as any[],
   get: vi.fn(), patch: vi.fn(), create: vi.fn(), remove: vi.fn(), restore: vi.fn(), sync: vi.fn(),
   folderCreate: vi.fn(), folderPatch: vi.fn(), folderRemove: vi.fn(),
+  session: vi.fn(), settingsGet: vi.fn(),
 }))
 vi.mock('../lib/db', () => ({
   SHELL_VERSION: 2,
@@ -52,14 +53,16 @@ vi.mock('../lib/db', () => ({
     },
     advanceOutboxDependents: vi.fn(async () => {}), markOutboxFailure: vi.fn(async () => {}),
     withOutboxReplayLock: async (_owner: string, task: () => Promise<void>) => { await task(); return true },
+    saveSession: vi.fn(async () => {}),
   }, publishBroadcast: vi.fn(),
 }))
 vi.mock('../lib/api', async () => {
   const actual = await vi.importActual<any>('../lib/api')
-  return { ...actual, api: { ...actual.api, sync: mocks.sync, notes: { get: mocks.get, patch: mocks.patch, create: mocks.create, remove: mocks.remove, restore: mocks.restore }, folders: { create: mocks.folderCreate, patch: mocks.folderPatch, remove: mocks.folderRemove } } }
+  return { ...actual, api: { ...actual.api, session: mocks.session, settings: { ...actual.api.settings, get: mocks.settingsGet }, sync: mocks.sync, notes: { get: mocks.get, patch: mocks.patch, create: mocks.create, remove: mocks.remove, restore: mocks.restore }, folders: { create: mocks.folderCreate, patch: mocks.folderPatch, remove: mocks.folderRemove } } }
 })
 import { useNotes } from './notes'
 import { prefetchRecentContents } from './notes'
+import { useSession } from './session'
 import { useUi } from './ui'
 import { ApiError } from '../lib/api'
 
@@ -83,6 +86,7 @@ beforeEach(() => {
   mocks.folderCreate.mockReset(); mocks.folderPatch.mockReset(); mocks.folderRemove.mockReset();
   mocks.remove.mockReset(); mocks.restore.mockReset()
   mocks.sync.mockReset()
+  mocks.session.mockReset(); mocks.settingsGet.mockReset()
   mocks.sync.mockRejectedValue(new Error('sync is unavailable in this test'))
   mocks.get.mockResolvedValue({ ...note })
   useNotes.setState({ notes: { [note.id]: note }, contents: { [note.id]: note.content },
@@ -479,4 +483,43 @@ it('keeps local summary fields when a write response omits them', async () => {
 
   expect(useNotes.getState().notes[note.id].summarySettings).toEqual(stored.summarySettings)
   expect(useNotes.getState().notes[note.id].summary?.text).toBe('saved text')
+})
+
+it('adopts the session pushed with a full snapshot instead of refetching it', () => {
+  vi.stubGlobal('matchMedia', (query: string) => ({
+    matches: false, media: query, onchange: null,
+    addListener() {}, removeListener() {},
+    addEventListener() {}, removeEventListener() {},
+    dispatchEvent: () => false,
+  }))
+  useSession.setState({ status: 'loading', user: null, site: null })
+  useNotes.getState().applySync({
+    ...sync(note),
+    notes: [],
+    full: true,
+    settingsChanged: true,
+    profileChanged: true,
+    siteChanged: true,
+    profile: {
+      id: 'user-1', login: 'admin', username: 'admin', name: 'Admin',
+      avatarUrl: '', role: 'owner', createdAt: 1,
+    },
+    site: {
+      name: 'Inkstone', initialized: true, registrationOpen: false,
+      r2Enabled: false, kvEnabled: false, attachmentStorage: 'none',
+      realtimeEnabled: false, version: '0.8.0',
+      aiSummary: { enabled: true, allowAutoGenerate: false },
+    },
+    settings: { editor: { fontSize: 18 } },
+  } as unknown as SyncResponse)
+
+  const session = useSession.getState()
+  expect(session.status).toBe('authed')
+  expect(session.user?.id).toBe('user-1')
+  expect(session.settings.editor.fontSize).toBe(18)
+  // 关键：不再为 settings / profile / site 各发一次请求。
+  expect(mocks.settingsGet).not.toHaveBeenCalled()
+  expect(mocks.session).not.toHaveBeenCalled()
+  useSession.setState({ status: 'loading', user: null, site: null })
+  vi.unstubAllGlobals()
 })

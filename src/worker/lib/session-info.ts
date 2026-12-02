@@ -6,17 +6,22 @@ import { rowToUser, USER_COLUMNS } from '../middleware/auth'
 import { getAiSummarySettings, getAllowRegistration } from './instance-settings'
 
 export async function buildSiteInfo(env: Env): Promise<SiteInfo> {
-  const row = await env.DB.prepare(`SELECT 1 AS n FROM users LIMIT 1`).first<{ n: number }>()
+  // 三个查询互不依赖，并行发；串行在线上就是三个 D1 往返。
+  const [row, registrationOpen, aiSummary] = await Promise.all([
+    env.DB.prepare(`SELECT 1 AS n FROM users LIMIT 1`).first<{ n: number }>(),
+    getAllowRegistration(env.DB),
+    getAiSummarySettings(env.DB),
+  ])
   return {
     name: env.APP_NAME || 'Inkstone',
     initialized: (row?.n ?? 0) > 0,
-    registrationOpen: await getAllowRegistration(env.DB),
+    registrationOpen,
     r2Enabled: Boolean(env.FILES),
     kvEnabled: Boolean(env.FILES_KV),
     attachmentStorage: selectAttachmentStorage(env),
     realtimeEnabled: Boolean(env.SYNC_HUB),
     version: APP_VERSION,
-    aiSummary: await getAiSummarySettings(env.DB),
+    aiSummary,
   }
 }
 

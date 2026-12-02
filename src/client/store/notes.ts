@@ -358,10 +358,18 @@ export const useNotes = create<NotesState>((set, get) => ({
     applySync(payload) {
         if (payload.full && !payload.hasMore)
             lastFullSyncAt = Date.now();
-        if (payload.settingsChanged)
-            void useSession.getState().refreshSettings().catch(() => { });
-        if (payload.profileChanged || payload.siteChanged)
-            void useSession.getState().refresh().catch(() => { });
+        // 快照第一页已带设置 / 资料 / 站点，直接用；旧服务端没有时退回按标志拉取。
+        const pushedSession = payload.profile && payload.site && payload.settings
+            ? { user: payload.profile, site: payload.site, settings: payload.settings }
+            : null;
+        if (pushedSession)
+            useSession.getState().applyPushedSession(pushedSession);
+        else {
+            if (payload.settingsChanged)
+                void useSession.getState().refreshSettings().catch(() => { });
+            if (payload.profileChanged || payload.siteChanged)
+                void useSession.getState().refresh().catch(() => { });
+        }
         const deletionIds = payload.deletions
             .filter((item) => item.entity === 'note')
             .map((item) => item.id);
