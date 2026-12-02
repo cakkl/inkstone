@@ -134,6 +134,24 @@ describe('explorer and collection navigation', () => {
         expect(useUi.getState().listCollapsed).toBe(true);
     });
 
+    it('opens a tree note in the secondary pane on Alt click, like the notes list', async () => {
+        // 桌面断点：canOpenToSide 才为真
+        vi.stubGlobal('matchMedia', (query: string) => ({
+            matches: query.includes('min-width: 1180px'), addEventListener() {}, removeEventListener() {},
+        }));
+        const openNote = vi.fn(async (id: string) => { useUi.getState().setActiveNote(id); });
+        useNotes.setState({ openNote });
+        await act(() => root.render(createElement(Sidebar)));
+        await click(button(container, t('navigation.all_notes') + '1'));
+        await click(button(container, folder.name));
+        await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
+        const row = container.querySelector<HTMLButtonElement>('[data-tree-note-open]')!;
+        await act(() => {
+            row.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, altKey: true }));
+        });
+        expect(openNote).toHaveBeenLastCalledWith(note.id, { pane: 'secondary' });
+    });
+
     it('toggles a folder from anywhere on its row without closing the drawer', async () => {
         useUi.setState({ navDrawerOpen: true });
         await act(() => root.render(createElement(Sidebar)));
