@@ -523,3 +523,16 @@ it('adopts the session pushed with a full snapshot instead of refetching it', ()
   useSession.setState({ status: 'loading', user: null, site: null })
   vi.unstubAllGlobals()
 })
+
+it('still refetches settings when an older server sends only the flags', () => {
+  mocks.settingsGet.mockResolvedValue({ editor: { fontSize: 19 } })
+  useNotes.getState().applySync({
+    ...sync(note),
+    notes: [],
+    settingsChanged: true,
+    profileChanged: false,
+    siteChanged: false,
+  })
+  expect(mocks.settingsGet).toHaveBeenCalledTimes(1)
+  expect(mocks.session).not.toHaveBeenCalled()
+})
