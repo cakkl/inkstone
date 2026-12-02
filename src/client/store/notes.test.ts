@@ -108,6 +108,36 @@ it('keeps the loaded content revision until remote content arrives', async () =>
   expect(useNotes.getState().notes[note.id].rev).toBe(2)
 })
 
+it('keeps typing made while the create request is in flight', async () => {
+  // 草稿态下打字不进 dirty，服务器返回的旧快照会把本地内容覆盖（快速打 123456 只剩 1）。
+  mocks.sync.mockResolvedValue({ ...sync(note), notes: [] })
+  let resolveCreate!: (value: Note) => void
+  mocks.create.mockImplementation(() => new Promise<Note>((done) => { resolveCreate = done }))
+  mocks.patch.mockImplementation(async (id: string, patch: Record<string, unknown>) => ({
+    ...note, id, ...patch, rev: 2,
+  }))
+
+  const id = (await useNotes.getState().createNote({ open: false }))!
+  expect(useNotes.getState().drafts.has(id)).toBe(true)
+
+  useNotes.getState().editContent(id, '1')
+  useNotes.getState().editContent(id, '123456')
+  expect(useNotes.getState().contents[id]).toBe('123456')
+
+  // 服务器只收到了第一个字
+  resolveCreate({ ...note, id, title: '', content: '1', rev: 1 })
+  // fake timers 下 setTimeout 不会自己走，手动抽干微任务即可。
+  for (let i = 0; i < 10; i += 1) await Promise.resolve()
+
+  expect(useNotes.getState().contents[id]).toBe('123456')
+
+  await useNotes.getState().flush({ immediate: true })
+  const patched = mocks.patch.mock.calls.at(-1)
+  expect(patched?.[0]).toBe(id)
+  expect(patched?.[1]).toMatchObject({ content: '123456' })
+  vi.clearAllTimers()
+})
+
 it('saves conflicting local edits as a copy without retrying over the server note', async () => {
   useNotes.getState().editContent(note.id, 'offline local edit')
   const remote = { ...note, rev: 3, content: 'remote important edit' }

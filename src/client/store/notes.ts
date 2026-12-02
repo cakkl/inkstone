@@ -2220,6 +2220,10 @@ async function materializeDraft(id: string, set: SetNotesState, get: () => Notes
     pendingNoteCreates.set(id, request);
     try {
         const note = await request;
+        // 请求在飞时用户可能继续输入：草稿态不进 dirty，adoptNote 会用服务器那份旧快照
+        // 覆盖本地内容（快速打 123456 只剩 1）。先记下最新值，采纳后再补一次写。
+        const latestContent = get().contents[id];
+        const latestTitle = get().notes[id]?.title;
         adoptNote(note, set, get);
         clearDraft(id, set, get);
         const patch: DraftPatch = {
@@ -2229,9 +2233,10 @@ async function materializeDraft(id: string, set: SetNotesState, get: () => Notes
         };
         if (Object.keys(patch).length)
             await get().patchNote(id, patch);
-        const latestContent = get().contents[id];
-        if (latestContent !== undefined && (latestContent !== content || get().notes[id]?.title !== summary.title))
-            stageNoteTextWrite(id, latestContent, get().notes[id]?.title, set, get);
+        const contentAdvanced = latestContent !== undefined && latestContent !== content;
+        const titleAdvanced = latestTitle !== undefined && latestTitle !== summary.title;
+        if (latestContent !== undefined && (contentAdvanced || titleAdvanced))
+            stageNoteTextWrite(id, latestContent, latestTitle, set, get);
     }
     catch (err) {
         toastError(err, t("notes.could_not_create_note"));
