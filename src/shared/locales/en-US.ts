@@ -1052,6 +1052,8 @@ export const EN_US_MESSAGES = {
     "folders.choose_parent": "Choose parent folder",
     "folders.color": "Color",
     "folders.delete_contents_move_up": "{value0} direct notes and {value1} child folders will move up one level. Notes inside child folders stay in those folders.",
+    "folders.delete_contents_move_up_with_trashed": "{value0} direct notes and {value1} child folders will move up one level, and {value2} more notes currently in the trash move up as well. Notes inside child folders stay in those folders.",
+    "folders.delete_only_trashed_notes_move_up": "This folder only holds {value0} notes in the trash. They move up one level after deleting the folder and are not deleted.",
     "folders.icon": "Icon",
     "folders.includes_subfolders": "Includes notes in subfolders",
     "folders.move_to": "Move to…",
