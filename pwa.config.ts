@@ -359,12 +359,62 @@ async function pruneFileCache(cache) {
 }
 
 function warmOfflineCache(notifyWhenComplete) {
-  if (!warmPromise) {
-    warmPromise = runOfflineWarmup(notifyWhenComplete).finally(() => {
+  if (!warmPromise) {    warmPromise = (async () => {
+      if (!(await warmAllowed())) return
+      await runOfflineWarmup(notifyWhenComplete)
+    })().finally(() => {
       warmPromise = null
     })
   }
   return warmPromise
+}
+
+/**
+ * 退避状态存 Cache Storage 而不是内存：SW 随时会被回收，只存内存会「忘了刚失败过」。
+ */
+const WARM_STATE_URL = '/.inkstone-warm-state'
+const WARM_BACKOFF_BASE_MS = 30 * 1000
+const WARM_BACKOFF_MAX_MS = 30 * 60 * 1000
+
+async function readWarmState() {
+  try {
+    const assets = await caches.open(ASSET_CACHE)
+    const stored = await assets.match(WARM_STATE_URL)
+    if (!stored) return null
+    const value = await stored.json()
+    const retryAt = Number(value?.retryAt)
+    if (!Number.isFinite(retryAt)) return null
+    const failures = Number(value?.failures)
+    return { retryAt, failures: Number.isFinite(failures) ? failures : 0 }
+  } catch {
+    return null
+  }
+}
+
+async function warmAllowed() {
+  const state = await readWarmState()
+  return !state || Date.now() >= state.retryAt
+}
+
+async function recordWarmFailure() {
+  const state = await readWarmState()
+  const failures = (state?.failures ?? 0) + 1
+  const delay = Math.min(WARM_BACKOFF_MAX_MS, WARM_BACKOFF_BASE_MS * 2 ** Math.min(failures - 1, 6))
+  try {
+    const assets = await caches.open(ASSET_CACHE)
+    await assets.put(WARM_STATE_URL, new Response(JSON.stringify({ failures, retryAt: Date.now() + delay }), {
+      headers: { 'Content-Type': 'application/json' },
+    }))
+  } catch {
+  }
+}
+
+async function clearWarmState() {
+  try {
+    const assets = await caches.open(ASSET_CACHE)
+    await assets.delete(WARM_STATE_URL)
+  } catch {
+  }
 }
 
 async function runOfflineWarmup(notifyWhenComplete) {
@@ -396,8 +446,10 @@ async function runOfflineWarmup(notifyWhenComplete) {
     })
     await writeCurrentManifest(assets)
     await pruneAssetCache(assets)
+    await clearWarmState()
     await broadcastStatus('ready', ALL_OFFLINE_URLS.length, ALL_OFFLINE_URLS.length, notifyWhenComplete)
   } catch (error) {
+    await recordWarmFailure()
     await broadcastStatus('error', await countAvailable(), ALL_OFFLINE_URLS.length, false)
     throw error
   }
