@@ -38,6 +38,7 @@ import {
   createDemoState,
   effectiveFolderSettings,
   listFolders,
+  listLinks,
   listTags,
   newDemoId,
   refreshNote,
@@ -747,6 +748,7 @@ export function createDemoBackend(): DemoBackend {
       notes: changed ? withDemoSummaries(state, [...state.notes.values()].map(summarize)) : [],
       folders: changed ? listFolders(state) : [],
       tags: changed ? listTags(state) : [],
+      links: changed ? listLinks(state) : [],
       deletions: [],
       serverTime: Date.now(),
     }
