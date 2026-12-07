@@ -3,6 +3,9 @@ import * as idbKeyval from 'idb-keyval'
 import type { UseStore } from 'idb-keyval'
 import type { Folder, FolderNoteSettings, Note, NoteSummary, PublicUser, SessionInfo, SiteInfo, SyncLink, Tag } from '@shared/types'
 import { CLIENT_DATABASE_NAME } from './runtime'
+import type { LinksFingerprint } from './shell-cache'
+
+export { SHELL_VERSION } from './shell-cache'
 
 const optionalIdbExport = (name: string): unknown => Object.prototype.hasOwnProperty.call(idbKeyval, name)
   ? Reflect.get(idbKeyval, name)
@@ -19,6 +22,7 @@ const KEY = {
   links: 'links',
   shellVersion: 'shell-version',
   fullSyncedAt: 'full-synced-at',
+  linksFingerprint: 'links-fingerprint',
   cursor: 'cursor',
   drafts: 'drafts',
   content: (id: string) => `note:${id}`,
@@ -39,11 +43,8 @@ interface ShellData {
   links: Record<string, SyncLink[]>
   version: number
   fullSyncedAt: number
+  linksFingerprint: LinksFingerprint | null
 }
-
-/** 缓存结构版本：2 起包含 links 索引，旧版本缓存需要一次全量同步补齐。 */
-/** 本地缓存结构版本：升号会让所有客户端作废缓存、重拉全量。3 = NoteSummary 新增 summary/summarySettings。 */
-export const SHELL_VERSION = 3
 
 /** 跨标签页重放锁的最长等待时间；超时后调用方退回到「只刷新待办计数」。 */
 const OUTBOX_LOCK_WAIT_MS = 30_000
@@ -174,6 +175,13 @@ function normalizeNoteLinks(value: unknown): Record<string, SyncLink[]> {
   return result
 }
 
+function normalizeLinksFingerprint(value: unknown): LinksFingerprint | null {
+  if (!isRecord(value)) return null
+  const { sources, total } = value
+  if (!isFiniteNumber(sources) || !isFiniteNumber(total) || sources < 0 || total < 0) return null
+  return { sources: Math.trunc(sources), total: Math.trunc(total) }
+}
+
 async function safeGet<T>(key: string): Promise<T | undefined> {
   try {
     return await get<T>(key, store)
@@ -278,11 +286,12 @@ export const localDb = {
     links: Record<string, SyncLink[]>
     version: number
     fullSyncedAt: number
+    linksFingerprint: LinksFingerprint | null
   } | null> {
-    const shellKeys = [KEY.notes, KEY.folders, KEY.tags, KEY.cursor, KEY.drafts, KEY.links, KEY.shellVersion, KEY.fullSyncedAt].map((key) => userScopedKey(key))
+    const shellKeys = [KEY.notes, KEY.folders, KEY.tags, KEY.cursor, KEY.drafts, KEY.links, KEY.shellVersion, KEY.fullSyncedAt, KEY.linksFingerprint].map((key) => userScopedKey(key))
     try {
       const values = await getMany(shellKeys, store)
-      const [notes, folders, tags, cursor, drafts, links, version, fullSyncedAt] = values as [
+      const [notes, folders, tags, cursor, drafts, links, version, fullSyncedAt, linksFingerprint] = values as [
         NoteSummary[] | undefined,
         Folder[] | undefined,
         Tag[] | undefined,
@@ -291,6 +300,7 @@ export const localDb = {
         unknown,
         number | undefined,
         number | undefined,
+        unknown,
       ]
       if (
         !Array.isArray(notes) || !notes.every(isNoteSummary) ||
@@ -309,6 +319,7 @@ export const localDb = {
         links: normalizeNoteLinks(links),
         version: typeof version === 'number' && Number.isSafeInteger(version) ? version : 1,
         fullSyncedAt: typeof fullSyncedAt === 'number' && Number.isFinite(fullSyncedAt) ? fullSyncedAt : 0,
+        linksFingerprint: normalizeLinksFingerprint(linksFingerprint),
       }
     } catch {
       return null
@@ -327,6 +338,7 @@ export const localDb = {
           [userScopedKey(KEY.links, userId), data.links],
           [userScopedKey(KEY.shellVersion, userId), data.version],
           [userScopedKey(KEY.fullSyncedAt, userId), data.fullSyncedAt],
+          [userScopedKey(KEY.linksFingerprint, userId), data.linksFingerprint],
         ],
         store,
       )
