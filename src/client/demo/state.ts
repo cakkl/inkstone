@@ -13,9 +13,11 @@ import type {
   NoteVersion,
   PublicUser,
   ShareInfo,
+  SyncLink,
   Tag,
   UserSettings,
 } from '@shared/types'
+import { buildTitleIndex, linksForContent } from '../lib/note-links'
 
 export interface DemoAttachment {
   meta: Attachment
@@ -195,6 +197,13 @@ export function listTags(state: DemoState): Tag[] {
       createdAt: Date.now() - 86_400_000,
     }
   })
+}
+
+/** 图谱与反链的数据源；双链标题对不上时 targetId 为 null（客户端据此画待创建虚线圈）。 */
+export function listLinks(state: DemoState): SyncLink[] {
+  const notes = [...state.notes.values()].filter((item) => item.deletedAt === null)
+  const index = buildTitleIndex(Object.fromEntries(notes.map((item) => [item.id, summarize(item)])))
+  return notes.flatMap((item) => linksForContent(item.id, item.content, index))
 }
 
 function note(

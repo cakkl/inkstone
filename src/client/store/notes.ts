@@ -9,6 +9,7 @@ import { api, ApiError, CLIENT_ID } from '../lib/api';
 import { localDb, publishBroadcast, SHELL_VERSION, type BroadcastPayload, type FolderOutboxItem, type NotePatchOutboxItem, type OutboxItem } from '../lib/db';
 import { folderDescendantIds } from '../lib/folders';
 import { buildTitleIndex, linksForContent } from '../lib/note-links';
+import { linksFingerprint, shellCacheIssues, type LinksFingerprint } from '../lib/shell-cache';
 import { useSession } from './session';
 import { useUi, type WorkspacePane } from './ui';
 import { getLocale, t, useLocale } from "../lib/i18n";
@@ -153,9 +154,8 @@ const validatedRevisions = new Map<string, number>();
 const purgedNoteIds = new Map<string, number | null>();
 const noteRequestEpochs = new Map<string, number>();
 const STALE_NOTE_REQUEST = Symbol('stale-note-request');
-const FULL_SYNC_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
-const FULL_SYNC_SUSPECT_WINDOW_MS = 24 * 60 * 60 * 1000;
 let lastFullSyncAt = 0;
+let lastLinksFingerprint: LinksFingerprint | null = null;
 export const useNotes = create<NotesState>((set, get) => ({
     notes: {},
     contents: {},
@@ -186,6 +186,7 @@ export const useNotes = create<NotesState>((set, get) => ({
                 const cached = await localDb.loadShell();
                 if (cached) {
                     lastFullSyncAt = cached.fullSyncedAt;
+                    lastLinksFingerprint = cached.linksFingerprint;
                     const cachedNotes = Object.fromEntries(cached.notes.map((note) => {
                         const normalized = normalizeNoteSummaryTags(note);
                         return [normalized.id, normalized];
@@ -205,12 +206,9 @@ export const useNotes = create<NotesState>((set, get) => ({
                 }
                 let pullError: unknown;
                 try {
-                    const now = Date.now();
-                    const linksLookMissing = cached !== null && Object.keys(cached.links).length === 0 &&
-                        cached.notes.length > 0 && now - lastFullSyncAt > FULL_SYNC_SUSPECT_WINDOW_MS;
-                    const stale = cached !== null && now - lastFullSyncAt > FULL_SYNC_MAX_AGE_MS;
+                    // 缓存不可用或诊断出缺数据时才拉全量；缓存仍照常先用，断网不丢。
                     await get().pull({
-                        force: !cached || cached.version < SHELL_VERSION || linksLookMissing || stale,
+                        force: !cached || shellCacheIssues(cached, Date.now()).length > 0,
                     });
                 }
                 catch (err) {
@@ -356,8 +354,6 @@ export const useNotes = create<NotesState>((set, get) => ({
         return tracked;
     },
     applySync(payload) {
-        if (payload.full && !payload.hasMore)
-            lastFullSyncAt = Date.now();
         // 快照第一页已带设置 / 资料 / 站点，直接用；旧服务端没有时退回按标志拉取。
         const pushedSession = payload.profile && payload.site && payload.settings
             ? { user: payload.profile, site: payload.site, settings: payload.settings }
@@ -389,6 +385,7 @@ export const useNotes = create<NotesState>((set, get) => ({
             }
         }
         const previousNoteIds = payload.full ? Object.keys(get().notes) : [];
+        let persist = false;
         set((state) => {
             const notes = applyNotePatchIntents(reconcileNotes(state.notes, payload.notes, payload.deletions, payload.full, state.drafts));
             const links = mergeNoteLinks(state.links, payload.links, payload.notes, payload.deletions);
@@ -403,6 +400,11 @@ export const useNotes = create<NotesState>((set, get) => ({
                     : mergeById(state.tags, payload.tags, payload.deletions, 'tag', tagEqual),
                 notes,
             );
+            // 全量快照收完才记时间与指纹：增量同步的链接只会更少，不能拿来当基准。
+            if (payload.full && !payload.hasMore) {
+                lastFullSyncAt = Date.now();
+                lastLinksFingerprint = linksFingerprint(links);
+            }
             if (notes === state.notes &&
                 links === state.links &&
                 folders === state.folders &&
@@ -414,18 +416,12 @@ export const useNotes = create<NotesState>((set, get) => ({
                 folderStateGeneration++;
             if (tags !== state.tags)
                 tagStateGeneration++;
-            localDb.scheduleShellSave({
-                notes: Object.values(notes),
-                folders,
-                tags,
-                cursor: payload.cursor,
-                drafts: [...state.drafts],
-                links,
-                version: SHELL_VERSION,
-                fullSyncedAt: lastFullSyncAt,
-            });
+            persist = true;
             return { notes, links, folders, tags, cursor: payload.cursor };
         });
+        // 数据没变时 set 提前返回，但全量的时间戳与指纹仍要写入，否则每次启动都会重拉全量。
+        if (persist || (payload.full && !payload.hasMore))
+            scheduleShellSave(get);
         reconcileFolderUi(get().folders);
         for (const remote of payload.notes) {
             if (hasOwnContent(get().contents, remote.id) && !dirty.has(remote.id))
@@ -2149,6 +2145,7 @@ function scheduleShellSave(get: () => NotesState): void {
         links: state.links,
         version: SHELL_VERSION,
         fullSyncedAt: lastFullSyncAt,
+        linksFingerprint: lastLinksFingerprint,
     });
 }
 type DraftPatch = Partial<Pick<NoteSummary, 'isPinned' | 'isStarred' | 'isArchived'>> & { folderId?: string | null };
