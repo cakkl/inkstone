@@ -93,6 +93,8 @@ export async function buildSnapshot(env: Env, userId: string): Promise<Snapshot>
   const noteFiles: BackupFile[] = []
   const noteEntries: MarkdownBackupNoteEntry[] = []
   const usedPaths = new Set<string>()
+  const notePages: PlannedNoteRef[][] = []
+  const openNote = createVerifiedNoteReader(env, userId, attachmentPathById, notePages)
   let afterId = ''
 
   while (true) {
@@ -109,6 +111,9 @@ export async function buildSnapshot(env: Env, userId: string): Promise<Snapshot>
       }
     }
     await loadReferencedAttachments(env.DB, userId, missingAttachmentIds, attachmentsById)
+
+    const pageIndex = notePages.length
+    const pageRefs: PlannedNoteRef[] = []
 
     for (const row of page.results) {
       const note = toNote(row)
@@ -169,19 +174,18 @@ export async function buildSnapshot(env: Env, userId: string): Promise<Snapshot>
         sha256,
         contentType: 'text/markdown; charset=utf-8',
         kind: 'note',
-        open: () => openPlannedNote(
-          env,
-          userId,
-          row.id,
-          row.rev,
-          path,
-          sha256,
-          attachmentPathById,
-          noteAttachmentIds,
-        ),
+        open: () => openNote(pageIndex, row.id),
+      })
+      pageRefs.push({
+        id: row.id,
+        rev: row.rev,
+        path,
+        sha256,
+        attachmentIds: [...noteAttachmentIds],
       })
     }
 
+    notePages.push(pageRefs)
     afterId = page.results.at(-1)!.id
     if (page.results.length < NOTE_PAGE_SIZE) break
   }
@@ -447,26 +451,67 @@ function renderNoteBody(
   })
 }
 
-async function openPlannedNote(
+/** 流式阶段需要复核的笔记：构建期的路径、哈希与引用附件，用于发现并发修改。 */
+interface PlannedNoteRef {
+  id: string
+  rev: number
+  path: string
+  sha256: string
+  attachmentIds: string[]
+}
+
+/**
+ * 按页批量取回并校验笔记内容。逐篇查询会让每篇笔记都消耗一次 D1 子请求，
+ * Workers Free 单次调用只有 50 个，几十篇就会失败。
+ * 只缓存当前页，流式读取按页顺序推进，内存峰值与构建阶段取一页时相当。
+ */
+function createVerifiedNoteReader(
   env: Env,
   userId: string,
-  noteId: string,
-  expectedRev: number,
-  notePath: string,
-  expectedSha256: string,
   attachmentPaths: ReadonlyMap<string, string>,
-  referencedIds: ReadonlySet<string>,
-): Promise<ReadableStream<Uint8Array>> {
-  const row = await env.DB.prepare(
-    `SELECT ${NOTE_COLUMNS_FULL} FROM notes n
-      WHERE n.user_id = ?1 AND n.id = ?2 AND n.rev = ?3`,
-  ).bind(userId, noteId, expectedRev).first<NoteRow>()
-  if (!row) throw new Error(`A note changed while the backup was running: ${noteId}`)
-  const bytes = encoder.encode(renderNoteBody(row.content, notePath, attachmentPaths, referencedIds))
-  if ((await sha256Hex(bytes)) !== expectedSha256) {
-    throw new Error(`A note changed while the backup was running: ${row.title}`)
+  pages: PlannedNoteRef[][],
+) {
+  let cachedPage = -1
+  let cached = new Map<string, Uint8Array>()
+  return async (pageIndex: number, noteId: string): Promise<ReadableStream<Uint8Array>> => {
+    if (pageIndex !== cachedPage) {
+      cached = await readVerifiedNotePage(env, userId, attachmentPaths, pages[pageIndex] ?? [])
+      cachedPage = pageIndex
+    }
+    const bytes = cached.get(noteId)
+    if (!bytes) throw new Error(`A note changed while the backup was running: ${noteId}`)
+    return streamBytes(bytes)
   }
-  return streamBytes(bytes)
+}
+
+async function readVerifiedNotePage(
+  env: Env,
+  userId: string,
+  attachmentPaths: ReadonlyMap<string, string>,
+  refs: readonly PlannedNoteRef[],
+): Promise<Map<string, Uint8Array>> {
+  const out = new Map<string, Uint8Array>()
+  if (!refs.length) return out
+  // json_each 规避 D1 单语句 99 个绑定参数的上限（页大小为 100）。
+  const { results } = await env.DB.prepare(
+    `SELECT ${NOTE_COLUMNS_FULL} FROM notes n
+      WHERE n.user_id = ?1 AND n.id IN (SELECT value FROM json_each(?2))`,
+  ).bind(userId, JSON.stringify(refs.map((ref) => ref.id))).all<NoteRow>()
+  const byId = new Map(results.map((row) => [row.id, row]))
+  for (const ref of refs) {
+    const row = byId.get(ref.id)
+    if (!row || row.rev !== ref.rev) {
+      throw new Error(`A note changed while the backup was running: ${ref.path}`)
+    }
+    const bytes = encoder.encode(
+      renderNoteBody(row.content, ref.path, attachmentPaths, new Set(ref.attachmentIds)),
+    )
+    if ((await sha256Hex(bytes)) !== ref.sha256) {
+      throw new Error(`A note changed while the backup was running: ${ref.path}`)
+    }
+    out.set(ref.id, bytes)
+  }
+  return out
 }
 
 async function openVerifiedAttachment(
