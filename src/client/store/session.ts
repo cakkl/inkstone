@@ -126,7 +126,7 @@ export const useSession = create<SessionState>((set, get) => ({
 
   applyPushedSession(info) {
     adopt(info, set)
-    void persistSession(info).catch(() => {})
+    void persistSession(info).catch((error) => { console.warn('[inkstone] session cache write failed', error) })
   },
 
   async refreshSettings() {
@@ -413,6 +413,7 @@ async function persistSession(info: SessionInfo): Promise<void> {
   else {
     sessionCacheEpoch++
     await sessionCacheTask.catch(() => {})
+    // 服务端返回匿名：清缓存，下次启动就是「无缓存」状态。
     await localDb.clearSession()
   }
 }
@@ -435,13 +436,15 @@ async function runLoad(
     if (sequence !== sessionRequestSequence) return
     adopt(info, set)
     if (info.user)
-      void persistSession(info).catch(() => {})
+      void persistSession(info).catch((error) => { console.warn('[inkstone] session cache write failed', error) })
     else
       await persistSession(info)
   } catch (err) {
     if (sequence !== sessionRequestSequence) return
     // 会话确实失效才回登录页。
     if (err instanceof ApiError && err.isAuth) {
+      // 这条会直接导致「下次启动无会话缓存」，必须留下痕迹。
+      console.warn('[inkstone] session cache cleared: server reports the session is invalid')
       void localDb.clearSession()
       set({ status: 'anonymous', user: null, authError: null })
       return

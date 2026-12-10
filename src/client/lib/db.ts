@@ -55,6 +55,8 @@ let pendingShellUserId: string | null = null
 let activeUserId: string | null = null
 const supportsUserNamespaces = typeof entries === 'function' && typeof delMany === 'function'
 let forceUserNamespaces = false
+/** 会话写失败只报一次；下次写成功重置。 */
+let sessionSaveFailureLogged = false
 
 export interface OutboxItem {
   id: string
@@ -182,6 +184,12 @@ function normalizeLinksFingerprint(value: unknown): LinksFingerprint | null {
   return { sources: Math.trunc(sources), total: Math.trunc(total) }
 }
 
+/** 会话缓存诊断：只记原因与错误对象，不含会话内容。 */
+function warnSessionCache(reason: string, error?: unknown): void {
+  if (error === undefined) console.warn(`[inkstone] session cache ${reason}`)
+  else console.warn(`[inkstone] session cache ${reason}`, error)
+}
+
 async function safeGet<T>(key: string): Promise<T | undefined> {
   try {
     return await get<T>(key, store)
@@ -255,12 +263,31 @@ async function bindLocalUser(userId: string): Promise<void> {
 export const localDb = {
   async loadSession(): Promise<SessionInfo | null> {
     const value = await safeGet<unknown>(KEY.session)
-    if (!isRecord(value) || !isPublicUser(value.user) || !isSiteInfo(value.site)) return null
-    if (value.settings !== null && !isRecord(value.settings)) return null
-    if (await safeGet<string>(KEY.userId) !== value.user.id) return null
+    // 没有这个键是正常状态（首次访问、刚登出），不记日志。
+    if (value === undefined) return null
+    if (!isRecord(value) || !isPublicUser(value.user) || !isSiteInfo(value.site)) {
+      warnSessionCache('rejected: invalid structure')
+      return null
+    }
+    if (value.settings !== null && !isRecord(value.settings)) {
+      warnSessionCache('rejected: invalid settings')
+      return null
+    }
+    let storedUserId: string | undefined
+    try {
+      storedUserId = await get<string>(KEY.userId, store)
+    } catch (error) {
+      warnSessionCache('rejected: user id unreadable', error)
+      return null
+    }
+    if (storedUserId !== value.user.id) {
+      warnSessionCache('rejected: user mismatch')
+      return null
+    }
     try {
       await bindLocalUser(value.user.id)
-    } catch {
+    } catch (error) {
+      warnSessionCache('rejected: local user binding failed', error)
       return null
     }
     return value as unknown as SessionInfo
@@ -271,7 +298,13 @@ export const localDb = {
     try {
       await bindLocalUser(info.user.id)
       await set(KEY.session, info, store)
-    } catch {
+      sessionSaveFailureLogged = false
+    } catch (error) {
+      // 只报第一次：写失败会反复重试，每次都打日志只会刷屏。
+      if (!sessionSaveFailureLogged) {
+        sessionSaveFailureLogged = true
+        warnSessionCache('write failed, session will not survive a reload', error)
+      }
     }
   },
 
