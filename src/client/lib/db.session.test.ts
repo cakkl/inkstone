@@ -47,6 +47,9 @@ afterEach(() => {
   warn.mockRestore()
 })
 
+const warned = (fragment: string) => warn.mock.calls.some((call: unknown[]) =>
+  call.map((part) => String(part)).join(' ').includes(fragment))
+
 describe('loadSession diagnostics', () => {
   it('stays silent when nothing was ever cached', async () => {
     expect(await localDb.loadSession()).toBeNull()
@@ -56,18 +59,18 @@ describe('loadSession diagnostics', () => {
   it('logs a distinct reason per rejection', async () => {
     mocks.mem.set('session', { user: null, site })
     expect(await localDb.loadSession()).toBeNull()
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining('invalid structure'))
+    expect(warned('invalid structure')).toBe(true)
 
     warn.mockClear()
     mocks.mem.set('session', { user, site, settings: 5 })
     expect(await localDb.loadSession()).toBeNull()
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining('invalid settings'))
+    expect(warned('invalid settings')).toBe(true)
 
     warn.mockClear()
     mocks.mem.set('session', session)
     mocks.mem.set('userId', 'another-user')
     expect(await localDb.loadSession()).toBeNull()
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining('user mismatch'))
+    expect(warned('user mismatch')).toBe(true)
   })
 
   it('returns the cached session without logging when everything matches', async () => {
@@ -92,7 +95,8 @@ describe('saveSession diagnostics', () => {
     await localDb.saveSession(session)
     await localDb.saveSession(session)
     expect(warn).toHaveBeenCalledTimes(1)
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining('write failed'), expect.any(Error))
+    expect(warned('write failed')).toBe(true)
+    expect(warn.mock.calls[0]!.at(-1)).toBeInstanceOf(Error)
 
     mocks.failSet = false
     await localDb.saveSession(session)

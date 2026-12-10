@@ -186,8 +186,9 @@ function normalizeLinksFingerprint(value: unknown): LinksFingerprint | null {
 
 /** 会话缓存诊断：只记原因与错误对象，不含会话内容。 */
 function warnSessionCache(reason: string, error?: unknown): void {
-  if (error === undefined) console.warn(`[inkstone] session cache ${reason}`)
-  else console.warn(`[inkstone] session cache ${reason}`, error)
+  // 首个参数保持纯字面量：拼进 format string 的变量可能被当成占位符。
+  if (error === undefined) console.warn('[inkstone] session cache', reason)
+  else console.warn('[inkstone] session cache', reason, error)
 }
 
 async function safeGet<T>(key: string): Promise<T | undefined> {
