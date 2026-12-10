@@ -439,6 +439,8 @@ export const EN_US_MESSAGES = {
     "notes.no_favorites_yet": "No favorites yet",
     "notes.no_matching_notes": "No matching notes",
     "notes.no_notes_yet": "No notes yet",
+    "notes.could_not_load_notes": "Sync failed",
+    "notes.could_not_load_notes_description": "The network or the server is unavailable. Please try again later.",
     "notes.notes": " notes",
     "notes.notes_93aeb9": " notes)",
     "notes.nothing_has_been_edited_recently": "Nothing has been edited recently",

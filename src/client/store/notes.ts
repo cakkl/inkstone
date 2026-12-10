@@ -24,6 +24,8 @@ interface NotesState {
     cursor: number;
     hydrated: boolean;
     loading: boolean;
+    /** 首次同步失败且无可信快照；UI 据此区分「加载失败」与「真的没有笔记」。 */
+    syncFailed: boolean;
     saveStatus: SaveStatus;
     lastSavedAt: number;
     pendingCount: number;
@@ -166,6 +168,7 @@ export const useNotes = create<NotesState>((set, get) => ({
     cursor: 0,
     hydrated: false,
     loading: false,
+    syncFailed: false,
     saveStatus: 'idle',
     lastSavedAt: 0,
     pendingCount: 0,
@@ -176,7 +179,7 @@ export const useNotes = create<NotesState>((set, get) => ({
         if (bootstrapPromise)
             return bootstrapPromise;
         const run = async () => {
-            set({ loading: true });
+            set({ loading: true, syncFailed: false });
             try {
                 const userId = useSession.getState().user?.id;
                 if (!userId)
@@ -220,9 +223,11 @@ export const useNotes = create<NotesState>((set, get) => ({
                 for (const item of await localDb.getNotePatchOutbox().catch(() => []))
                     rememberNotePatchIntent(item.noteId, item.kind, item.patch);
                 await replayNotePatchOutbox(set, get);
-                if (pullError)
+                if (pullError) {
+                    // 无快照时空 notes 只代表还没拿到，不代表没有笔记。
+                    set({ syncFailed: !cached });
                     throw pullError;
-
+                }
                 const state = get();
                 const notes = state.notes;
                 let workspace = useUi.getState();
@@ -265,6 +270,7 @@ export const useNotes = create<NotesState>((set, get) => ({
                 }
             }
             finally {
+                // 失败也要置 hydrated，否则骨架屏永远停着；失败状态由 syncFailed 表达。
                 set({ loading: false, hydrated: true });
                 scheduleContentPrefetch(get);
             }
@@ -354,6 +360,8 @@ export const useNotes = create<NotesState>((set, get) => ({
         return tracked;
     },
     applySync(payload) {
+        if (get().syncFailed)
+            set({ syncFailed: false });
         // 快照第一页已带设置 / 资料 / 站点，直接用；旧服务端没有时退回按标志拉取。
         const pushedSession = payload.profile && payload.site && payload.settings
             ? { user: payload.profile, site: payload.site, settings: payload.settings }

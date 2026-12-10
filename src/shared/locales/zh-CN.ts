@@ -440,6 +440,8 @@ export const ZH_CN_MESSAGES = {
     "notes.no_favorites_yet": "还没有收藏",
     "notes.no_matching_notes": "没有匹配的笔记",
     "notes.no_notes_yet": "还没有笔记",
+    "notes.could_not_load_notes": "同步失败",
+    "notes.could_not_load_notes_description": "网络不通或服务端暂时不可用，请稍后重试。",
     "notes.notes": "篇",
     "notes.notes_93aeb9": "篇）",
     "notes.nothing_has_been_edited_recently": "最近没有编辑过什么",
