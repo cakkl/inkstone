@@ -23,7 +23,8 @@ beforeEach(async () => {
     vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
     await initI18n();
     useUi.setState({ ...originalUi, listCollapsed: true, view: 'all', folderId: null, activeNoteId: null, expandedFolders: [], mobilePane: 'list', searchList: false });
-    useNotes.setState({ ...originalNotes, folders: [folder], notes: { [note.id]: note }, tags: [], openNote: vi.fn(async (id) => { useUi.getState().setActiveNote(id); }) });
+    // 这些用例测加载完成后的交互，必须显式置 hydrated，否则渲染的是骨架。
+    useNotes.setState({ ...originalNotes, hydrated: true, loading: false, folders: [folder], notes: { [note.id]: note }, tags: [], openNote: vi.fn(async (id) => { useUi.getState().setActiveNote(id); }) });
     container = document.createElement('div');
     document.body.append(container);
     root = createRoot(container);
@@ -41,6 +42,24 @@ afterEach(async () => {
 
 const button = (scope: ParentNode, label: string) => [...scope.querySelectorAll<HTMLButtonElement>('button')].find((element) => element.textContent?.trim() === label || element.getAttribute('aria-label') === label)!;
 const click = async (element: HTMLElement) => { expect(element).toBeTruthy(); await act(() => element.click()); };
+
+describe('first paint before data is ready', () => {
+    it('shows skeletons instead of "no notes" / "create the first folder"', async () => {
+        // 模拟刚进入 AppShell 的那一帧：数据还没到位。
+        useNotes.setState({ hydrated: false, loading: false, folders: [], notes: {}, tags: [] });
+        await act(() => root.render(createElement('div', null, createElement(Sidebar), createElement(NoteList))));
+        expect(container.textContent).not.toContain(t('notes.no_notes_yet'));
+        expect(container.textContent).not.toContain(t('sidebar.create_first_folder'));
+        // 两处都应是骨架态：`.skeleton` 是 Skeleton 组件的统一类名。
+        expect(container.querySelector('[data-note-list] .skeleton')).toBeTruthy();
+        expect(container.querySelector('section .skeleton')).toBeTruthy();
+
+        // 数据到位后必须换成真实节点，不能一直停在骨架。
+        await act(() => { useNotes.setState({ hydrated: true, folders: [folder], notes: { [note.id]: note } }) });
+        expect(container.querySelector('[role="tree"]')).toBeTruthy();
+        expect(container.querySelector('[data-note-list] [role="option"]')).toBeTruthy();
+    });
+});
 
 describe('folder drag feedback', () => {
     async function drag(target: EventTarget, type: string) {

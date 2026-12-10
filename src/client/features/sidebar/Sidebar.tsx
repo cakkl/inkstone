@@ -7,6 +7,7 @@ import type { NoteSummary, Tag, ViewKind } from '@shared/types';
 import { compareTagNames } from '@shared/markdown-utils';
 import { cn } from '../../lib/cn';
 import { Avatar, IconButton, Logo, SectionLabel } from '../../components/primitives';
+import { Skeleton } from '../../components/feedback';
 import { Menu, Tooltip, confirm, useContextMenu, type MenuItem } from '../../components/overlay';
 import { switchThemeWithTransition, useUi } from '../../store/ui';
 import { useSession } from '../../store/session';
@@ -250,6 +251,8 @@ export function FolderSection({ mobile = false }: { mobile?: boolean }) {
     const tree = useFolderTree();
     const folders = useNotes((s) => s.folders ?? []);
     const notes = useNotes((s) => s.notes);
+    const hydrated = useNotes((s) => s.hydrated);
+    const syncFailed = useNotes((s) => s.syncFailed);
     const notesByFolder = useMemo(() => groupExplorerNotes(notes, folders, locale), [notes, folders, locale]);
     const activeNoteId = useUi((s) => s.activeNoteId);
     const activeFolderId = activeNoteId ? notes[activeNoteId]?.folderId : null;
@@ -398,12 +401,12 @@ export function FolderSection({ mobile = false }: { mobile?: boolean }) {
         </div>
       </div>
 
-      {tree.length === 0 ? (<button type="button" disabled={creating} onClick={() => void create(null)} className="mt-0.5 flex h-10 w-full items-center gap-2 rounded-[var(--r-md)] px-2 text-[12px] text-[var(--text-quaternary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)] disabled:pointer-events-none disabled:opacity-45 md:h-[30px]">
+      {!hydrated ? (<ExplorerSkeleton />) : syncFailed && tree.length === 0 ? (<p className="mt-1 px-2 text-[11.5px] text-[var(--text-quaternary)]">{t("notes.could_not_load_notes")}</p>) : tree.length === 0 ? (<button type="button" disabled={creating} onClick={() => void create(null)} className="mt-0.5 flex h-10 w-full items-center gap-2 rounded-[var(--r-md)] px-2 text-[12px] text-[var(--text-quaternary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)] disabled:pointer-events-none disabled:opacity-45 md:h-[30px]">
           <FolderPlus size={13}/>{t("sidebar.create_first_folder")}</button>) : null}
-        <div role="tree" aria-label={t("navigation.folder")} className="mt-0.5 space-y-px">
+        {hydrated && <div role="tree" aria-label={t("navigation.folder")} className="mt-0.5 space-y-px">
           {tree.map((node, index) => (<FolderRow key={node.id} node={node} notesByFolder={notesByFolder} mobile={mobile} canOpenToSide={canOpenToSide} siblings={tree} index={index} parentNode={null} parentSiblings={[]} onCreateChild={create} onMove={move} onChooseParent={setMovingId} onEditAppearance={setAppearanceId} onEditNoteSettings={setNoteSettingsId} createdFolderId={createdFolderId} renamingId={renamingId} onStartRename={setRenamingId} onFinishRename={() => setRenamingId(null)}/>))}
           {notesByFolder.get(null)?.map((note) => <ExplorerNote key={note.id} note={note} depth={0} canOpenToSide={canOpenToSide}/>)}
-        </div>
+        </div>}
       </section>
       <FolderPicker open={Boolean(movingFolder)} title={t("folders.choose_parent")} folders={folders} currentId={movingFolder?.parentId ?? null} excludedIds={excludedMoveTargets} onSelect={(parentId) => {
             if (movingId)
@@ -415,6 +418,15 @@ export function FolderSection({ mobile = false }: { mobile?: boolean }) {
         }} onClose={() => setAppearanceId(null)}/>
       <FolderNoteSettings open={Boolean(noteSettingsFolder)} folder={noteSettingsFolder} onClose={() => setNoteSettingsId(null)}/>
     </>);
+}
+/** 首次进入时的侧栏占位，避免「文件夹为空」被误读为数据丢失。 */
+function ExplorerSkeleton() {
+    return (<div className="mt-1 space-y-1 px-1.5" aria-hidden="true">
+      {Array.from({ length: 5 }, (_, index) => (<div key={index} className="flex items-center gap-2 px-1.5 py-1.5" style={{ opacity: 1 - index * 0.15 }}>
+          <Skeleton className="size-3.5 shrink-0 rounded-[var(--r-sm)]"/>
+          <Skeleton className="h-[11px]" style={{ width: `${52 + ((index * 17) % 38)}%` }}/>
+        </div>))}
+    </div>);
 }
 function FolderRow({ node, notesByFolder, mobile, canOpenToSide, siblings, index, parentNode, parentSiblings, onCreateChild, onMove, onChooseParent, onEditAppearance, onEditNoteSettings, createdFolderId, renamingId, onStartRename, onFinishRename, }: {
     node: FolderNode;

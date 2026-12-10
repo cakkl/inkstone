@@ -55,8 +55,8 @@ export function NoteList() {
     const contents = useNotes((s) => s.contents);
     const folders = useNotes((s) => s.folders);
     const tags = useNotes((s) => s.tags);
-    const loading = useNotes((s) => s.loading);
     const hydrated = useNotes((s) => s.hydrated);
+    const syncFailed = useNotes((s) => s.syncFailed);
     const online = useNotes((s) => s.online);
     const openNote = useNotes((s) => s.openNote);
     const { emptyTrash, emptyingTrash } = useEmptyTrash();
@@ -315,7 +315,7 @@ export function NoteList() {
       </header>
 
       <div key={`${view}:${folderId ?? ''}:${tag ?? ''}`} ref={listRef} data-note-list role="listbox" aria-label={title} aria-multiselectable="true" aria-activedescendant={activeNoteId && renderedIds.has(activeNoteId) ? `note-option-${activeNoteId}` : undefined} tabIndex={0} onKeyDown={onKeyDown} className="anim-view-content min-h-0 flex-1 overflow-y-auto px-2 pb-4 outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[var(--accent)]">
-        {!hydrated && loading ? (<NoteListSkeleton />) : filtered.length === 0 ? (<ListEmpty view={view} filtering={Boolean(filter)}/>) : (groups.map((group) => (<div key={group.key} role="group" aria-label={group.label ?? title}>
+        {!hydrated ? (<NoteListSkeleton />) : syncFailed && Object.keys(allNotes).length === 0 ? (<SyncFailedEmpty onRetry={() => { void useNotes.getState().pull({ force: true }).catch(() => { }); }}/>) : filtered.length === 0 ? (<ListEmpty view={view} filtering={Boolean(filter)}/>) : (groups.map((group) => (<div key={group.key} role="group" aria-label={group.label ?? title}>
               {group.label && (<div className="px-2 pt-3 pb-1 text-[10.5px] font-semibold tracking-[0.06em] text-[var(--text-quaternary)]">
                   {group.label}
                 </div>)}
@@ -530,6 +530,10 @@ function BulkBar() {
 
       {folderPickerOpen && <FolderPicker open title={t("notes.move_to_folder")} folders={folders} currentId={commonFolderId} rootLabel={t("notes.remove_from_folder")} onSelect={(folderId) => void runAll(() => performAll((id) => patchNote(id, { folderId }), folderId ? t("notes.moved") : t("notes.moved_out")))} onClose={() => setFolderPickerOpen(false)}/>}
     </div>);
+}
+/** 同步失败且无快照：不能声称「没有笔记」，否则像是数据丢了。 */
+function SyncFailedEmpty({ onRetry }: { onRetry: () => void }) {
+    return (<Empty art="notes" title={t("notes.could_not_load_notes")} description={t("notes.could_not_load_notes_description")} action={(<button type="button" onClick={onRetry} className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-default)] px-3 text-[12.5px] text-[var(--text-secondary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]">{t("common.retry")}</button>)}/>);
 }
 function ListEmpty({ view, filtering }: {
     view: string;
