@@ -39,7 +39,9 @@ import {
   assertBundleCanBeRestored,
   buildJsonExport,
   buildSnapshot,
+  exportOverflowMessage,
   formatStamp,
+  snapshotExportOverflow,
 } from '../backup/snapshot'
 import { createBackupArchive } from '../backup/archive'
 import { sha256Hex } from '../lib/encoding'
@@ -125,6 +127,16 @@ transferRoutes.get('/export', async (c) => {
     }
 
     const snapshot = await buildSnapshot(c.env, userId)
+    // Free 计划单次请求只有 10 ms CPU；超限继续打包会被 exceededCpu 杀掉，
+    // 用户只看到一个 503。提前拒绝才能给出可操作的原因。
+    const overflow = snapshotExportOverflow(snapshot)
+    if (overflow !== null) {
+      throw new ApiError(413, 'payload_too_large', exportOverflowMessage(overflow), {
+        limitBytes: LIMITS.exportArchiveMaxBytes,
+        actualBytes: overflow,
+        hint: 'split',
+      })
+    }
     const archive = createBackupArchive(snapshot)
     const fixed = new FixedLengthStream(archive.byteLength)
     const completed = archive.stream.pipeTo(fixed.writable, { signal: abort.signal }).catch((error) => {

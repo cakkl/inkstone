@@ -27,6 +27,13 @@ export const LIMITS = {
   importBundleMaxBytes: 32 * 1024 * 1024,
   importArchiveEntriesMax: 2500,
   importArchiveExpandedMaxBytes: 80 * 1024 * 1024,
+  /**
+   * Worker 侧打包总量的上限（Free 计划 10 ms CPU）。
+   * 实测：ZIP 约 3 ms 基线 + 6.5 ms/MiB，JSON 约 7 ms/MiB，留余量后取 512 KiB。
+   * 超限必须提前拒绝——打包被 exceededCpu 杀掉时连失败记录都写不进去。
+   */
+  exportArchiveMaxBytes: 512 * 1024,
+  exportJsonMaxBytes: 1024 * 1024,
   versionsPerNote: 50,
   backupRunsKept: 50,
   backupTargetsMax: 12,

@@ -12,7 +12,7 @@ import type { Env } from '../env'
 import { decryptSecret } from '../lib/crypto'
 import { newId } from '../lib/id'
 import { acquireLease } from '../lib/lease'
-import { buildSnapshot, type Snapshot } from './snapshot'
+import { buildSnapshot, exportOverflowMessage, snapshotExportOverflow, type Snapshot } from './snapshot'
 import { friendlyError, isTransientBackupError } from './common'
 import { forEachConcurrent } from './concurrency'
 import { s3Deliver, s3DeleteArchive, s3Test, type S3Secret } from './s3'
@@ -153,6 +153,37 @@ async function runBackupUnlocked(
 
   const user = await env.DB.prepare(`SELECT settings FROM users WHERE id = ?1`).bind(userId).first<{ settings: string }>()
   const retentionCount = mergeSettings(user ? safeParse(user.settings) : {}).backup.retentionCount
+
+  // 预检：Free 计划单次调用只有 10 ms CPU。超限时不去尝试打包——
+  // 打包被 exceededCpu 杀掉会连同失败记录一起丢失，用户在设置里看不到任何原因。
+  const overflow = snapshotExportOverflow(snapshot)
+  if (overflow !== null) {
+    const message = truncateText(exportOverflowMessage(overflow), 1000)
+    const results: BackupTargetResult[] = targets.map((target) => ({
+      targetId: target.id,
+      targetName: target.name,
+      targetType: target.type,
+      ok: false,
+      files: 0,
+      bytes: 0,
+      ms: Date.now() - startedAt,
+      error: message,
+    }))
+    const skipped: BackupRun = {
+      id: runId,
+      trigger: options.trigger,
+      status: 'failed',
+      startedAt,
+      finishedAt: Date.now(),
+      noteCount: snapshot.noteCount,
+      fileCount: 0,
+      bytes: 0,
+      results,
+    }
+    await recordOutcomeSafely(env, userId, skipped, targets)
+    return skipped
+  }
+
   const results = new Array<BackupTargetResult>(targets.length)
   await forEachConcurrent(targets, 2, async (target, index) => {
     results[index] = await deliverToTarget(env, target, snapshot, retentionCount)

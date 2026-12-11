@@ -1,18 +1,28 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { Env } from '../env'
 import { runBackup, type TargetRow } from './engine'
+import { LIMITS } from '@shared/constants'
 
 const mocks = vi.hoisted(() => ({
   deliver: vi.fn(), retain: vi.fn(), release: Object.assign(vi.fn(async () => {}), { renew: vi.fn(async () => true) }),
+  snapshotBytes: { value: 10 }, dbBatches: { value: 0 },
 }))
 vi.mock('../lib/lease', () => ({ acquireLease: vi.fn(async () => mocks.release) }))
 vi.mock('../lib/crypto', () => ({ decryptSecret: vi.fn(async () => ({ password: 'password' })) }))
-vi.mock('./snapshot', () => ({ buildSnapshot: vi.fn(async () => ({ noteCount: 1, bytes: 10, payloadFiles: [], stamp: '20261004-000000-000', createdAt: new Date() })) }))
+vi.mock('./snapshot', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./snapshot')>()
+  return {
+    ...actual,
+    buildSnapshot: vi.fn(async () => ({ noteCount: 1, bytes: mocks.snapshotBytes.value, payloadFiles: [], stamp: '20261004-000000-000', createdAt: new Date() })),
+  }
+})
 vi.mock('./webdav', () => ({ webdavDeliver: mocks.deliver, webdavDeleteArchive: vi.fn(), webdavTest: vi.fn() }))
 vi.mock('./retention', () => ({ retainSuccessfulBackup: mocks.retain }))
 
 beforeEach(() => {
   vi.clearAllMocks()
+  mocks.snapshotBytes.value = 10
+  mocks.dbBatches.value = 0
   mocks.deliver.mockResolvedValue({ files: 1, bytes: 10 })
   mocks.retain.mockResolvedValue(undefined)
 })
@@ -28,7 +38,7 @@ function environment(): Env {
         async first() { return { settings: '{"backup":{"retentionCount":7}}' } },
       }
     },
-    async batch() { return [] },
+    async batch() { mocks.dbBatches.value += 1; return [] },
   } } as unknown as Env
 }
 
@@ -53,4 +63,18 @@ it('reports cleanup failure separately while preserving successful backup status
   expect(run.status).toBe('success')
   expect(run.results[0]).toMatchObject({ ok: true, files: 1, bytes: 10, error: null, warning: 'Delete denied: HTTP 403' })
   expect(mocks.deliver).toHaveBeenCalledOnce()
+})
+
+/** 超限时必须「不尝试打包」并落库，否则打包被杀会连失败记录一起丢。 */
+it('skips packing and records a visible failure when the snapshot is too large', async () => {
+  mocks.snapshotBytes.value = LIMITS.exportArchiveMaxBytes + 1
+  const run = await runBackup(environment(), 'user', { trigger: 'cron' })
+  expect(run.status).toBe('failed')
+  expect(mocks.deliver).not.toHaveBeenCalled()
+  expect(mocks.retain).not.toHaveBeenCalled()
+  expect(run.results[0]?.ok).toBe(false)
+  // 消息要能让用户明白这是计划限制而非 bug。
+  expect(run.results[0]?.error).toContain('10 ms')
+  // 失败必须写进 backup_runs / backup_targets，不能静默。
+  expect(mocks.dbBatches.value).toBeGreaterThan(0)
 })

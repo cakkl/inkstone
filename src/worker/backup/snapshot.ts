@@ -430,12 +430,37 @@ export function assertBundleCanBeRestored(bundle: Uint8Array): void {
   assertBundleByteLengthCanBeRestored(bundle.byteLength)
 }
 
+/**
+ * Worker 侧序列化 JSON 的 CPU 上限。超限继续构造只会被 `exceededCpu` 杀掉，
+ * 用户拿不到任何响应，所以必须提前拒绝。
+ */
 function assertBundleByteLengthCanBeRestored(byteLength: number): void {
-  if (byteLength > LIMITS.importBundleMaxBytes) {
-    throw ApiError.tooLarge(
-      `The JSON export exceeds ${formatBytes(LIMITS.importBundleMaxBytes)} restore limit`,
+  if (byteLength > LIMITS.exportJsonMaxBytes) {
+    throw new ApiError(
+      413,
+      'payload_too_large',
+      `The JSON export is ${formatBytes(byteLength)}, over the ${formatBytes(LIMITS.exportJsonMaxBytes)} `
+      + 'the Workers Free plan can build in one request (10 ms CPU). '
+      + 'Use the folder backup after the browser-side archive is available.',
+      { limitBytes: LIMITS.exportJsonMaxBytes, actualBytes: byteLength, hint: 'split' },
     )
   }
+}
+
+/**
+ * 打包前预检。必须在 `deliverToTarget` 之前调：打包被 CPU 限制杀掉时 isolate 直接终止，
+ * `waitUntil` 里的失败记录不保证执行，用户与日志都看不到原因。
+ *
+ * 比较解压后总量；本项目 ZIP 不压缩，两者近似相等。
+ */
+export function snapshotExportOverflow(snapshot: Pick<Snapshot, 'bytes'>): number | null {
+  return snapshot.bytes > LIMITS.exportArchiveMaxBytes ? snapshot.bytes : null
+}
+
+export function exportOverflowMessage(totalBytes: number): string {
+  return `The backup is ${formatBytes(totalBytes)}, over the ${formatBytes(LIMITS.exportArchiveMaxBytes)} `
+    + 'the Workers Free plan can pack in one request (10 ms CPU). '
+    + 'Remove some attachments, or use the folder backup after the browser-side archive is available.'
 }
 
 function renderNoteBody(

@@ -11,12 +11,16 @@ const mocks = vi.hoisted(() => ({
   buildJsonExport: vi.fn(async () => '{}'),
 }))
 vi.mock('../src/worker/lib/lease', () => ({ acquireLease: vi.fn(async () => mocks.release) }))
-vi.mock('../src/worker/backup/snapshot', () => ({
-  buildSnapshot: mocks.buildSnapshot,
-  buildJsonExport: mocks.buildJsonExport,
-  assertBundleCanBeRestored: vi.fn(),
-  formatStamp: vi.fn(() => 'stamp'),
-}))
+vi.mock('../src/worker/backup/snapshot', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/worker/backup/snapshot')>()
+  return {
+    ...actual,
+    buildSnapshot: mocks.buildSnapshot,
+    buildJsonExport: mocks.buildJsonExport,
+    assertBundleCanBeRestored: vi.fn(),
+    formatStamp: vi.fn(() => 'stamp'),
+  }
+})
 vi.mock('../src/worker/backup/archive', () => ({ createBackupArchive: mocks.createBackupArchive }))
 
 let source: ReadableStreamDefaultController<Uint8Array>
