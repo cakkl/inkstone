@@ -77,6 +77,8 @@ interface RequestOptions {
   body?: unknown
   signal?: AbortSignal
   formData?: FormData
+  /** 原始请求体（上传文件时直接给 `File`/`Blob`，避免再包一层 multipart）。 */
+  rawBody?: BodyInit
   /** 毫秒；`0` 表示不限，默认 30s。断网时靠它快速失败，不会卡在浏览器自己的 TCP 超时上。 */
   timeoutMs?: number
 }
@@ -84,7 +86,7 @@ interface RequestOptions {
 const DEFAULT_TIMEOUT_MS = 30_000
 
 async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
-  const { method = 'GET', body, signal, formData, timeoutMs = DEFAULT_TIMEOUT_MS } = options
+  const { method = 'GET', body, signal, formData, rawBody, timeoutMs = DEFAULT_TIMEOUT_MS } = options
 
   // 已经知道离线时没必要再等 fetch 挂到超时。
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
@@ -99,6 +101,8 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   let payload: BodyInit | undefined
   if (formData) {
     payload = formData
+  } else if (rawBody !== undefined) {
+    payload = rawBody
   } else if (body !== undefined) {
     headers['Content-Type'] = 'application/json'
     payload = JSON.stringify(body)
@@ -452,12 +456,18 @@ export const api = {
       `/api/files${toQuery({ cursor })}`,
       { signal },
     ),
-    upload: (file: File, noteId?: string) => {
-      const form = new FormData()
-      form.append('file', file)
-      if (noteId) form.append('noteId', noteId)
+    upload: async (file: File, noteId?: string) => {
+      // 摘要必须在浏览器侧算：Worker 全量 SHA-256 在 Free 计划里约 30 ms，是 10 ms 预算的 3 倍。
+      // 算好随请求带上，由 R2 边写边校验，Worker 就只剩一次流透传。
+      const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer())
+      const sha256 = [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('')
       // 大文件在慢网下可能远超 30s，上传不设超时。
-      return request<Attachment>('/api/files', { method: 'POST', formData: form, timeoutMs: 0 })
+      return request<Attachment>(`/api/files/stream${toQuery({
+        filename: file.name || 'file',
+        mime: file.type,
+        noteId,
+        sha256,
+      })}`, { method: 'PUT', rawBody: file, timeoutMs: 0 })
     },
     remove: (id: string) => request<{ ok: true }>(`/api/files/${id}`, { method: 'DELETE' }),
     prune: () => request<{ removed: number; freedBytes: number }>('/api/files/prune', { method: 'POST', timeoutMs: 0 }),

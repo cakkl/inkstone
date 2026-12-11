@@ -14,7 +14,7 @@ import {
   attachmentObjectKey,
   type AttachmentObjectStorage,
 } from '../attachments/keys'
-import { persistAttachmentWithinQuota } from '../attachments/storage'
+import { persistAttachmentStream, persistAttachmentWithinQuota, sanitizeAttachmentFilename } from '../attachments/storage'
 import type { AppBindings } from '../env'
 import { ApiError } from '../lib/errors'
 import { isValidId, isValidSlug, newId } from '../lib/id'
@@ -42,6 +42,8 @@ interface AttachmentRow {
 
 const ATTACHMENT_LIST_PAGE_SIZE = 500
 const ATTACHMENT_SCAN_PAGE_SIZE = 100
+/** 探测 mime 与图片尺寸所需前缀。JPEG 要跳过 APPn/EXIF 段，64 KiB 足够盖常见相机原图。 */
+const STREAM_PROBE_BYTES = 64 * 1024
 
 function encodeContentDispositionFilename(filename: string): string {
   return encodeURIComponent(filename).replace(/['()*]/g, (character) =>
@@ -180,6 +182,138 @@ filesRoutes.post('/', requireAuth, async (c) => {
   }
   return c.json(attachment, 201)
 })
+
+/**
+ * 流式上传：请求体就是文件字节，Worker 只读前 `STREAM_PROBE_BYTES` 做探测。
+ *
+ * 另开一条路径是因为 multipart 必须先拿到完整 body（`readFormDataWithinLimit`
+ * 读进堆再交 `formData()`，双重拷贝）。`POST /` 保留给 MCP 与脚本这类
+ * 本来就在内存里有数据、无法提供流式摘要的调用方。
+ */
+filesRoutes.put('/stream', requireAuth, async (c) => {
+  const userId = c.get('userId')
+  try {
+    await consumeAttemptBudget(c.env.DB, [{
+      key: `attachment-upload:${userId}`,
+      maxAttempts: LIMITS.attachmentUploadsPerHour,
+      windowMs: 60 * 60 * 1000,
+      lockMs: 60 * 60 * 1000,
+    }])
+  } catch (error) {
+    if (error instanceof ThrottleError) {
+      throw new ApiError(
+        429,
+        'too_many_attempts',
+        `Too many uploads. Try again in ${error.retryAfterSec} seconds`,
+        { retryAfter: error.retryAfterSec },
+      )
+    }
+    throw error
+  }
+
+  // R2 只接受已知长度的流，所以声明长度是硬要求，不能靠分块推断。
+  const declared = Number(c.req.header('Content-Length'))
+  if (!Number.isSafeInteger(declared) || declared <= 0) {
+    throw ApiError.badRequest('Streamed uploads require a Content-Length header')
+  }
+  if (declared > LIMITS.attachmentMaxBytes) {
+    throw ApiError.tooLarge('The file exceeds the 25 MB limit')
+  }
+  const body = c.req.raw.body
+  if (!body) throw ApiError.badRequest('Missing upload body')
+
+  const filename = sanitizeAttachmentFilename(c.req.query('filename') ?? 'file')
+  const reportedMime = c.req.query('mime') ?? ''
+  const declaredSha256 = (c.req.query('sha256') ?? '').toLowerCase() || null
+  if (declaredSha256 && !/^[0-9a-f]{64}$/.test(declaredSha256)) {
+    throw ApiError.badRequest('sha256 must be a 64-character lowercase hex digest')
+  }
+  const rawNoteId = c.req.query('noteId')
+  const noteId = rawNoteId ? rawNoteId.slice(0, 128) : null
+  if (noteId) {
+    const owned = await c.env.DB.prepare(
+      `SELECT id FROM notes WHERE id = ?1 AND user_id = ?2 AND deleted_at IS NULL`,
+    )
+      .bind(noteId, userId)
+      .first<{ id: string }>()
+    if (!owned) throw ApiError.badRequest('The associated note does not exist')
+  }
+
+  const id = newId()
+  const now = Date.now()
+  const stored = await persistAttachmentStream(c.env, {
+    id,
+    userId,
+    noteId,
+    filename,
+    reportedMime,
+    size: declared,
+    declaredSha256,
+    createdAt: now,
+    // 惰性：配额通过后才读 body，被拒的上传不必白读一遍。
+    openStream: () => readHead(body, Math.min(STREAM_PROBE_BYTES, declared), declared),
+  })
+
+  const attachment: Attachment = {
+    id,
+    noteId,
+    filename: stored.filename,
+    mime: stored.mime,
+    size: stored.size,
+    width: stored.width,
+    height: stored.height,
+    url: `/api/files/${id}`,
+    createdAt: now,
+  }
+  return c.json(attachment, 201)
+})
+
+/**
+ * 读出前 `limit` 字节做探测，再把「前缀 + 剩余部分」拼回已知长度的流。
+ * 长度是硬要求：`R2Bucket.put()` 只接受 `request.body` 或 `FixedLengthStream` 可读端，
+ * 自拼的 `ReadableStream` 会报 `must have a known length`。
+ * 峰值内存只有 `limit` 加一个 chunk，不随文件大小增长。
+ */
+async function readHead(
+  body: ReadableStream<Uint8Array>,
+  limit: number,
+  totalLength: number,
+): Promise<{ head: Uint8Array; stream: ReadableStream<Uint8Array> }> {
+  const reader = body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  while (total < limit) {
+    const { done, value } = await reader.read()
+    if (done) break
+    chunks.push(value)
+    total += value.byteLength
+  }
+  const head = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    head.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+
+  const { readable, writable } = new FixedLengthStream(totalLength)
+  const writer = writable.getWriter()
+  void (async () => {
+    try {
+      for (const chunk of chunks) await writer.write(chunk)
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        await writer.write(value)
+      }
+      await writer.close()
+    } catch (error) {
+      await writer.abort(error).catch(() => {})
+      await reader.cancel(error).catch(() => {})
+    }
+  })()
+
+  return { head, stream: readable }
+}
 
 
 filesRoutes.get('/:id', async (c) => {

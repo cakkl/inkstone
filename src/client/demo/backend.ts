@@ -778,37 +778,39 @@ export function createDemoBackend(): DemoBackend {
       nextCursor: null,
     })
   })
-  app.post('/api/files', async (c) => {
-    const form = await c.req.raw.formData()
-    const file = form.get('file')
-    if (!(file instanceof File)) return apiError(400, 'bad_request', 'Missing file')
-    if (file.size > LIMITS.attachmentMaxBytes) {
+  app.put('/api/files/stream', async (c) => {
+    // 与真实 worker 保持一致：请求体就是文件字节，元数据在 query 里。
+    const body = await c.req.raw.arrayBuffer()
+    const size = body.byteLength
+    if (size > LIMITS.attachmentMaxBytes) {
       return apiError(413, 'payload_too_large', 'The file exceeds the 25 MB limit')
     }
     const usedBytes = [...state.attachments.values()]
       .reduce((total, attachment) => total + attachment.meta.size, 0)
-    if (usedBytes + file.size > LIMITS.attachmentQuotaBytes) {
+    if (usedBytes + size > LIMITS.attachmentQuotaBytes) {
       return apiError(413, 'payload_too_large', 'The account attachment quota has been reached')
     }
-    const rawNoteId = form.get('noteId')
-    const noteId = typeof rawNoteId === 'string' && rawNoteId ? rawNoteId.slice(0, 128) : null
+    const filename = c.req.query('filename') || 'file'
+    const mime = c.req.query('mime') || 'application/octet-stream'
+    const rawNoteId = c.req.query('noteId')
+    const noteId = rawNoteId ? rawNoteId.slice(0, 128) : null
     if (noteId) {
       const note = state.notes.get(noteId)
       if (!note || note.deletedAt !== null) {
         return apiError(400, 'bad_request', 'The associated note does not exist')
       }
     }
+    const file = new File([body], filename, { type: mime })
     const id = newDemoId()
-    const url = await browserFileUrl(file)
     const meta = {
       id,
       noteId,
-      filename: file.name || 'file',
-      mime: file.type || 'application/octet-stream',
-      size: file.size,
+      filename,
+      mime,
+      size,
       width: null,
       height: null,
-      url,
+      url: await browserFileUrl(file),
       createdAt: Date.now(),
     }
     state.attachments.set(id, { meta, file })

@@ -1,4 +1,5 @@
 import type { Env } from '../env'
+import { toHex } from '../lib/encoding'
 import type { AttachmentObjectStorage } from './keys'
 
 export interface AttachmentObjectMetadata {
@@ -62,6 +63,52 @@ export async function putAttachmentObject(
       sha256: metadata.sha256,
     },
   })
+}
+
+/**
+ * 流式写入：Worker 不把文件读进堆。
+ *
+ * `R2.put` 只接受已知长度的流（`request.body` 或 `FixedLengthStream` 可读端）；
+ * 传入 `sha256` 时 R2 边写边校验并回填实际摘要，这是唯一能省掉 Worker 全量 SHA-256 的路径。
+ * KV 无校验能力，只能用调用方声明的值。
+ *
+ * 返回实际落库的 sha256（R2 回填值优先）。
+ */
+export async function putAttachmentObjectStream(
+  env: Env,
+  storage: AttachmentObjectStorage,
+  key: string,
+  stream: ReadableStream<Uint8Array>,
+  metadata: AttachmentObjectMetadata,
+): Promise<string> {
+  if (storage === 'r2') {
+    if (!env.FILES) throw new Error('R2 attachment storage is not configured')
+    const object = await env.FILES.put(key, stream, {
+      httpMetadata: { contentType: metadata.mime, cacheControl: 'private, max-age=31536000, immutable' },
+      customMetadata: {
+        userId: metadata.userId,
+        objectId: metadata.objectId,
+        kind: metadata.kind,
+        sha256: metadata.sha256,
+      },
+      sha256: metadata.sha256,
+    })
+    const actual = object.checksums?.sha256
+    return actual ? toHex(actual) : metadata.sha256
+  }
+
+  if (!env.FILES_KV) throw new Error('KV attachment storage is not configured')
+  await env.FILES_KV.put(key, stream, {
+    metadata: {
+      userId: metadata.userId,
+      objectId: metadata.objectId,
+      kind: metadata.kind,
+      filename: metadata.filename,
+      mime: metadata.mime,
+      sha256: metadata.sha256,
+    },
+  })
+  return metadata.sha256
 }
 
 export async function readAttachmentObject(

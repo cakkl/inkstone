@@ -37,6 +37,12 @@ function byteStream(total, chunkSize = 256 * 1024) {
   })
 }
 
+/** 上传协议要求调用方声明摘要（Worker 不再全量计算）。 */
+async function sha256Hex(bytes) {
+  const digest = await crypto.subtle.digest('SHA-256', bytes)
+  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('')
+}
+
 function makeClient() {
   const jar = { cookie: '' }
   return {
@@ -851,31 +857,43 @@ console.log('[import atomicity]')
 
 console.log('[protected share attachment]')
 if (noteId) {
-  const streamedOversize = await fetch(BASE + '/api/files', {
-    method: 'POST',
+  // 新协议要求声明长度，且必须在读 body 之前就拒绝超限请求。
+  const oversizedStream = await fetch(BASE + '/api/files/stream?filename=big.bin&mime=application/octet-stream', {
+    method: 'PUT',
     headers: {
-      'Content-Type': 'multipart/form-data; boundary=inkstone-e2e',
+      'Content-Type': 'application/octet-stream',
+      'Content-Length': String(26 * 1024 * 1024),
       'X-Inkstone-Client': '1',
       Cookie: owner.jar.cookie,
     },
-    body: byteStream(11 * 1024 * 1024),
+    body: byteStream(26 * 1024 * 1024),
     duplex: 'half',
   })
-  const streamedError = await streamedOversize.json().catch(() => null)
+  const oversizedError = await oversizedStream.json().catch(() => null)
   check(
-    'chunked multipart cannot bypass the actual upload limit',
-    streamedOversize.status === 413 && streamedError?.error?.code === 'payload_too_large',
-    `status=${streamedOversize.status}`,
+    'streamed upload above the size limit is rejected before the body is read',
+    oversizedStream.status === 413 && oversizedError?.error?.code === 'payload_too_large',
+    `status=${oversizedStream.status}`,
   )
 
-  const spoofedForm = new FormData()
-  spoofedForm.set('file', new Blob(['<script>alert(1)</script>'], { type: 'image/png' }), 'fake.png')
-  spoofedForm.set('noteId', noteId)
-  const spoofedUpload = await fetch(BASE + '/api/files', {
-    method: 'POST',
-    headers: { 'X-Inkstone-Client': '1', Cookie: owner.jar.cookie },
-    body: spoofedForm,
-  })
+  const spoofedBytes = new TextEncoder().encode('<script>alert(1)</script>')
+  const spoofedUpload = await fetch(
+    BASE + '/api/files/stream' + new URLSearchParams({
+      filename: 'fake.png',
+      mime: 'image/png',
+      noteId: noteId ?? '',
+      sha256: await sha256Hex(spoofedBytes),
+    }),
+    {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'X-Inkstone-Client': '1',
+        Cookie: owner.jar.cookie,
+      },
+      body: spoofedBytes,
+    },
+  )
   const spoofedAttachment = await spoofedUpload.json().catch(() => null)
   const spoofedDownload = spoofedAttachment?.id
     ? await fetch(BASE + `/api/files/${spoofedAttachment.id}`, {
@@ -892,17 +910,24 @@ if (noteId) {
     spoofedDownload?.headers.get('cache-control') === 'private, no-store')
   if (spoofedAttachment?.id) await owner.req('DELETE', `/api/files/${spoofedAttachment.id}`)
 
-  const form = new FormData()
-  form.set('file', new Blob(['inkstone protected attachment'], { type: 'text/plain' }), 'e2e.txt')
-  form.set('noteId', noteId)
-  const uploadRes = await fetch(BASE + '/api/files', {
-    method: 'POST',
-    headers: {
-      'X-Inkstone-Client': '1',
-      Cookie: owner.jar.cookie,
+  const attachmentBytes = new TextEncoder().encode('inkstone protected attachment')
+  const uploadRes = await fetch(
+    BASE + '/api/files/stream' + new URLSearchParams({
+      filename: 'e2e.txt',
+      mime: 'text/plain',
+      noteId: noteId ?? '',
+      sha256: await sha256Hex(attachmentBytes),
+    }),
+    {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'X-Inkstone-Client': '1',
+        Cookie: owner.jar.cookie,
+      },
+      body: attachmentBytes,
     },
-    body: form,
-  })
+  )
   const attachment = await uploadRes.json().catch(() => null)
   const shareFixtureNote = await owner.req('GET', `/api/notes/${noteId}`)
   const linkedShareAttachment = attachment?.id
