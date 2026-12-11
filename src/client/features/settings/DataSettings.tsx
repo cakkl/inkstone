@@ -11,6 +11,7 @@ import { useNotes } from '../../store/notes';
 import { AttachmentManager } from '../attachments/AttachmentManager';
 import { t } from "../../lib/i18n";
 import { restoreMarkdownBackupFolder } from '../../lib/backup-import';
+import { exportBackup } from '../../lib/export-archive';
 import { useSettingsResource } from './resource';
 import { statsResource } from './resources';
 export function DataSettings() {
@@ -62,6 +63,12 @@ export function DataSettings() {
     const exportData = async (format: 'zip' | 'json') => {
         await run(`export-${format}`, async () => {
             try {
+                // ZIP 在浏览器里组包：Worker 打包要为每个条目算 CRC32，
+                // Free 计划 10 ms 预算下连 1 MiB 都撑不住。
+                if (format === 'zip') {
+                    await exportBackup();
+                    return;
+                }
                 await api.transfer.save(format);
             }
             catch (error) {

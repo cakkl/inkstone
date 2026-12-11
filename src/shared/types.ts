@@ -668,6 +668,31 @@ export interface ExportSummary {
   updatedAt: number
 }
 
+export type ExportPlanEntryKind = 'note' | 'attachment' | 'readme' | 'manifest' | 'complete'
+
+/**
+ * 浏览器组包用的清单条目：小文件内联 `inline`（base64），大文件只给 `url` 逐条下载。
+ */
+export type ExportPlanEntry =
+  | { path: string; kind: ExportPlanEntryKind; bytes: number; sha256: string; inline: string }
+  | {
+      path: string
+      kind: ExportPlanEntryKind
+      bytes: number
+      sha256: string
+      url: string
+      /** 笔记的版本号；下载时会带上，防止导出中途被改。 */
+      rev?: number
+    }
+
+export interface ExportPlan {
+  stamp: string
+  noteCount: number
+  attachmentCount: number
+  bytes: number
+  entries: ExportPlanEntry[]
+}
+
 export interface ExportBundle {
 
   format: string

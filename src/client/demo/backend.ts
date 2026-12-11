@@ -1066,6 +1066,25 @@ export function createDemoBackend(): DemoBackend {
   app.get('/api/backup/runs', (c) => c.json({ runs: state.backupRuns }))
 
   app.get('/api/export', (c) => exportResponse(state, c.req.query('format') === 'json' ? 'json' : 'zip'))
+  app.get('/api/export/plan', async (c) => {
+    // demo 的数据都在浏览器内存里，清单可以全部内联，省去逐条下载。
+    const prepared = await demoExportEntries(state, exportBundle(state), new TextEncoder())
+    if (typeof prepared === 'string') return apiError(413, 'payload_too_large', prepared)
+    const entries = await Promise.all(prepared.entries.map(async (entry) => ({
+      path: entry.path,
+      kind: 'note' as const,
+      bytes: entry.data.byteLength,
+      sha256: await sha256Hex(entry.data),
+      inline: bytesToBase64(entry.data),
+    })))
+    return c.json({
+      stamp: String(Date.now()),
+      noteCount: prepared.notes,
+      attachmentCount: prepared.attachments,
+      bytes: entries.reduce((sum, entry) => sum + entry.bytes, 0),
+      entries,
+    })
+  })
   app.post('/api/import', async (c) => {
     const form = await c.req.raw.formData()
     const files = form.getAll('file').filter((value): value is File => value instanceof File)
@@ -1381,6 +1400,15 @@ function revokeAttachment(url: string): void {
   if (url.startsWith('blob:') && typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(url)
 }
 
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = ''
+  const step = 0x8000
+  for (let i = 0; i < bytes.length; i += step) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + step))
+  }
+  return btoa(binary)
+}
+
 function absoluteShare(info: ShareInfo, requestUrl: string): ShareInfo {
   return { ...info, url: `${new URL(requestUrl).origin}/s/${info.slug}` }
 }
@@ -1479,6 +1507,26 @@ async function exportResponse(state: DemoState, format: 'json' | 'zip'): Promise
       },
     })
   }
+  const prepared = await demoExportEntries(state, baseBundle, encoder)
+  if (typeof prepared === 'string') return apiError(413, 'payload_too_large', prepared)
+  const data = createZip(prepared.entries)
+  return new Response(data as BodyInit, {
+    headers: {
+      'Content-Type': 'application/zip',
+      'Content-Disposition': 'attachment; filename="inkstone-demo.zip"',
+    },
+  })
+}
+
+/**
+ * 演示环境的导出条目。demo 的数据全在浏览器内存里，不存在 Worker CPU 限制，
+ * 因此清单可以全部内联——与真实环境的差别只在这里。
+ */
+async function demoExportEntries(
+  state: DemoState,
+  baseBundle: ExportBundle,
+  encoder: TextEncoder,
+): Promise<{ entries: Array<{ path: string, data: Uint8Array }>, notes: number, attachments: number } | string> {
   const storedAttachments = [...state.attachments.values()]
   const notes = [...state.notes.values()].map((note) => ({
     ...note,
@@ -1491,10 +1539,10 @@ async function exportResponse(state: DemoState, format: 'json' | 'zip'): Promise
   const expandedBytes = noteEntries.reduce((total, entry) => total + entry.data.byteLength, 0)
     + storedAttachments.reduce((total, attachment) => total + attachment.meta.size, 0)
   if (expandedBytes > LIMITS.importArchiveExpandedMaxBytes) {
-    return apiError(413, 'payload_too_large', 'The demo ZIP would exceed the 80 MB expanded archive limit')
+    return 'The demo ZIP would exceed the 80 MB expanded archive limit'
   }
   if (noteEntries.length + storedAttachments.length + 1 > LIMITS.importArchiveEntriesMax) {
-    return apiError(413, 'payload_too_large', 'The demo ZIP would contain too many files')
+    return 'The demo ZIP would contain too many files'
   }
 
   const attachments: ExportAttachment[] = []
@@ -1524,15 +1572,9 @@ async function exportResponse(state: DemoState, format: 'json' | 'zip'): Promise
     ...attachmentEntries,
   ]
   if (entries.reduce((total, entry) => total + entry.data.byteLength, 0) > LIMITS.importArchiveExpandedMaxBytes) {
-    return apiError(413, 'payload_too_large', 'The demo ZIP would exceed the 80 MB expanded archive limit')
+    return 'The demo ZIP would exceed the 80 MB expanded archive limit'
   }
-  const data = createZip(entries)
-  return new Response(data as BodyInit, {
-    headers: {
-      'Content-Type': 'application/zip',
-      'Content-Disposition': 'attachment; filename="inkstone-demo.zip"',
-    },
-  })
+  return { entries, notes: noteEntries.length, attachments: attachmentEntries.length }
 }
 
 function demoNoteEntries(notes: Iterable<Note>, encoder: TextEncoder): Array<{ path: string, data: Uint8Array }> {

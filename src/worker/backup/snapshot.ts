@@ -16,7 +16,7 @@ import {
 import { APP_VERSION, LIMITS } from '@shared/constants'
 import { extractAttachmentIds } from '@shared/markdown-utils'
 import { truncateText } from '@shared/text-utils'
-import type { ExportBundle } from '@shared/types'
+import type { ExportBundle, ExportPlan, ExportPlanEntry } from '@shared/types'
 import { estimateZipSizeFromSizes } from '@shared/zip'
 import {
   hasAttachmentStorage,
@@ -32,6 +32,14 @@ import { safeAttachmentMime } from '../lib/image'
 
 export type BackupFileKind = 'note' | 'attachment' | 'readme' | 'manifest' | 'complete'
 
+/**
+ * 浏览器组包时，大文件需要能单独下载。小文件（readme/manifest/complete）
+ * 直接内联进清单，省掉往返。
+ */
+export type BackupFileSource =
+  | { type: 'note'; id: string; rev: number }
+  | { type: 'attachment'; id: string }
+
 export interface BackupFile {
   path: string
   byteLength: number
@@ -39,6 +47,7 @@ export interface BackupFile {
   contentType: string
   kind: BackupFileKind
   open: () => Promise<ReadableStream<Uint8Array>>
+  source?: BackupFileSource
 }
 
 export interface MaterializedBackupFile {
@@ -174,6 +183,7 @@ export async function buildSnapshot(env: Env, userId: string): Promise<Snapshot>
         sha256,
         contentType: 'text/markdown; charset=utf-8',
         kind: 'note',
+        source: { type: 'note', id: row.id, rev: row.rev },
         open: () => openNote(pageIndex, row.id),
       })
       pageRefs.push({
@@ -207,6 +217,7 @@ export async function buildSnapshot(env: Env, userId: string): Promise<Snapshot>
     sha256: row.sha256,
     contentType: row.mime,
     kind: 'attachment',
+    source: { type: 'attachment', id: row.id },
     open: () => openVerifiedAttachment(env, row),
   }))
 
@@ -430,10 +441,7 @@ export function assertBundleCanBeRestored(bundle: Uint8Array): void {
   assertBundleByteLengthCanBeRestored(bundle.byteLength)
 }
 
-/**
- * Worker 侧序列化 JSON 的 CPU 上限。超限继续构造只会被 `exceededCpu` 杀掉，
- * 用户拿不到任何响应，所以必须提前拒绝。
- */
+/** Worker 侧序列化 JSON 的上限。超限继续构造会被 `exceededCpu` 杀掉，用户拿不到响应。 */
 function assertBundleByteLengthCanBeRestored(byteLength: number): void {
   if (byteLength > LIMITS.exportJsonMaxBytes) {
     throw new ApiError(
@@ -449,9 +457,7 @@ function assertBundleByteLengthCanBeRestored(byteLength: number): void {
 
 /**
  * 打包前预检。必须在 `deliverToTarget` 之前调：打包被 CPU 限制杀掉时 isolate 直接终止，
- * `waitUntil` 里的失败记录不保证执行，用户与日志都看不到原因。
- *
- * 比较解压后总量；本项目 ZIP 不压缩，两者近似相等。
+ * `waitUntil` 里的失败记录不保证执行。比较解压后总量，本项目 ZIP 不压缩。
  */
 export function snapshotExportOverflow(snapshot: Pick<Snapshot, 'bytes'>): number | null {
   return snapshot.bytes > LIMITS.exportArchiveMaxBytes ? snapshot.bytes : null
@@ -461,6 +467,122 @@ export function exportOverflowMessage(totalBytes: number): string {
   return `The backup is ${formatBytes(totalBytes)}, over the ${formatBytes(LIMITS.exportArchiveMaxBytes)} `
     + 'the Workers Free plan can pack in one request (10 ms CPU). '
     + 'Remove some attachments, or use the folder backup after the browser-side archive is available.'
+}
+
+/** 清单条目类型由 `@shared/types` 定义，服务端与浏览器共用。 */
+export type { ExportPlan, ExportPlanEntry } from '@shared/types'
+
+/**
+ * 只有这三类元数据内联进清单，笔记与附件一律走逐条下载。
+ * 不用尺寸阈值：笔记动辄上百 KB，阈值高则清单膨胀、base64 又把 CPU 拉回 Worker。
+ */
+const INLINE_KINDS: ReadonlySet<BackupFileKind> = new Set(['readme', 'manifest', 'complete'])
+
+/** 把快照转成浏览器组包用的清单：不含大文件字节，CRC32 因此完全由浏览器算。 */
+export async function buildExportPlan(snapshot: Snapshot): Promise<ExportPlan> {
+  const files = [...snapshot.payloadFiles, snapshot.manifestFile, snapshot.completeFile]
+  const entries: ExportPlanEntry[] = []
+  for (const file of files) {
+    if (INLINE_KINDS.has(file.kind)) {
+      entries.push({
+        path: file.path,
+        kind: file.kind,
+        bytes: file.byteLength,
+        sha256: file.sha256,
+        inline: bytesToBase64(await readBackupFile(file)),
+      })
+      continue
+    }
+    if (file.source?.type === 'note') {
+      entries.push({
+        path: file.path,
+        kind: file.kind,
+        bytes: file.byteLength,
+        sha256: file.sha256,
+        url: `/api/export/note/${file.source.id}`,
+        rev: file.source.rev,
+      })
+      continue
+    }
+    if (file.source?.type === 'attachment') {
+      entries.push({
+        path: file.path,
+        kind: file.kind,
+        bytes: file.byteLength,
+        sha256: file.sha256,
+        url: `/api/export/attachment/${file.source.id}`,
+      })
+      continue
+    }
+    throw new Error(`The backup entry cannot be streamed: ${file.path}`)
+  }
+  return {
+    stamp: snapshot.stamp,
+    noteCount: snapshot.noteCount,
+    attachmentCount: snapshot.attachmentCount,
+    bytes: snapshot.bytes,
+    entries,
+  }
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = ''
+  const step = 0x8000
+  for (let i = 0; i < bytes.length; i += step) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + step))
+  }
+  return btoa(binary)
+}
+
+/**
+ * 单篇笔记的备份内容。`notePath` 只影响调用方自己这份导出的目录结构，
+ * 但仍要拦住目录穿越与绝对路径。
+ */
+export async function openNoteForExport(
+  env: Env,
+  userId: string,
+  noteId: string,
+  notePath: string,
+): Promise<{ bytes: Uint8Array; contentType: string }> {
+  if (!isSafeBackupPath(notePath)) throw ApiError.badRequest('The export path is invalid')
+
+  const row = await env.DB.prepare(
+    `SELECT ${NOTE_COLUMNS_FULL} FROM notes n WHERE n.user_id = ?1 AND n.id = ?2`,
+  ).bind(userId, noteId).first<NoteRow>()
+  if (!row) throw ApiError.notFound('Note not found')
+
+  const referenced = [...new Set(extractAttachmentIds(row.content))]
+  const attachmentPaths = await loadAttachmentExportPaths(env, userId, referenced)
+  const note = toNote(row)
+  const bytes = encoder.encode(
+    renderNoteBody(note.content, notePath, attachmentPaths, new Set(referenced)),
+  )
+  return { bytes, contentType: 'text/markdown; charset=utf-8' }
+}
+
+/** 用 `json_each` 避开 D1 单语句 99 个绑定参数。 */
+async function loadAttachmentExportPaths(
+  env: Env,
+  userId: string,
+  ids: readonly string[],
+): Promise<Map<string, string>> {
+  const out = new Map<string, string>()
+  if (!ids.length) return out
+  const { results } = await env.DB.prepare(
+    `SELECT id, filename, sha256 FROM attachments
+      WHERE user_id = ?1 AND id IN (SELECT value FROM json_each(?2))`,
+  ).bind(userId, JSON.stringify(ids)).all<{ id: string; filename: string; sha256: string }>()
+  for (const row of results) {
+    out.set(row.id, backupAttachmentPath(row.sha256, safeSegment(row.filename)))
+  }
+  return out
+}
+
+/** 拒绝绝对路径、盘符与 `..`，避免清单被用来写到意外位置。 */
+function isSafeBackupPath(path: string): boolean {
+  if (!path || path.length > 1024) return false
+  if (path.startsWith('/') || /^[a-zA-Z]:/.test(path)) return false
+  return !path.split('/').some((segment) => segment === '..' || segment === '')
 }
 
 function renderNoteBody(

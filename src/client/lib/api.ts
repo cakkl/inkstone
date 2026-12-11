@@ -40,6 +40,7 @@ import type {
   TotpSetupInfo,
   TotpStatus,
   UserSettings,
+  ExportPlan,
 } from '@shared/types'
 import { publishBroadcast } from './db'
 import { getLocale, t, translateApiError } from './i18n'
@@ -556,6 +557,8 @@ export const api = {
 
   transfer: {
     save: saveDownload,
+    /** 浏览器组包用的清单：只有元数据，字节在组包时逐条取。 */
+    plan: () => request<ExportPlan>('/api/export/plan', { timeoutMs: 0 }),
     import: (
       files: File[],
       conflict: 'skip' | 'newer' | 'duplicate' = 'newer',

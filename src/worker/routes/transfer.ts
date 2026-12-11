@@ -23,7 +23,9 @@ import {
 } from '../attachments/storage'
 import {
   hasAttachmentStorage,
+  isAttachmentObjectStorage,
   readAttachmentObject,
+  readAttachmentObjectStream,
   selectAttachmentStorage,
 } from '../attachments/backend'
 import { attachmentObjectKey, type AttachmentObjectStorage } from '../attachments/keys'
@@ -37,10 +39,12 @@ import {
 import { enqueueNoteIndex } from '../mcp/ai-search'
 import {
   assertBundleCanBeRestored,
+  buildExportPlan,
   buildJsonExport,
   buildSnapshot,
   exportOverflowMessage,
   formatStamp,
+  openNoteForExport,
   snapshotExportOverflow,
 } from '../backup/snapshot'
 import { createBackupArchive } from '../backup/archive'
@@ -155,6 +159,72 @@ transferRoutes.get('/export', async (c) => {
   } finally {
     if (!streaming) await finish()
   }
+})
+
+/** 浏览器组包用的清单：只构建快照、返回条目元数据，不产 ZIP，因此没有 CRC32 成本。 */
+transferRoutes.get('/export/plan', async (c) => {
+  const userId = c.get('userId')
+  const snapshot = await buildSnapshot(c.env, userId)
+  const plan = await buildExportPlan(snapshot)
+  return c.json(plan, 200, { 'Cache-Control': 'private, no-store' })
+})
+
+/** 单篇笔记的备份内容。`path` 只影响调用方自己这份导出的目录结构。 */
+transferRoutes.get('/export/note/:id', async (c) => {
+  const userId = c.get('userId')
+  const id = c.req.param('id')
+  if (!isValidId(id)) throw ApiError.notFound('Note not found')
+  const { bytes, contentType } = await openNoteForExport(c.env, userId, id, c.req.query('path') ?? '')
+  return new Response(bytes as BodyInit, {
+    headers: { 'Content-Type': contentType, 'Cache-Control': 'private, no-store' },
+  })
+})
+
+/**
+ * 单份附件的原始字节，直接透传存储，不做全量校验和。
+ * 备份里附件按 sha256 去重且是原始字节，校验交给浏览器（组包时本来就要算 CRC32）。
+ */
+transferRoutes.get('/export/attachment/:id', async (c) => {
+  const userId = c.get('userId')
+  const id = c.req.param('id')
+  if (!isValidId(id)) throw ApiError.notFound('Attachment not found')
+  const row = await c.env.DB.prepare(
+    `SELECT id, user_id, filename, mime, size, sha256, storage FROM attachments
+      WHERE id = ?1 AND user_id = ?2`,
+  ).bind(id, userId).first<{
+    id: string
+    user_id: string
+    filename: string
+    mime: string
+    size: number
+    sha256: string
+    storage: string
+  }>()
+  if (!row) throw ApiError.notFound('Attachment not found')
+  if (!isAttachmentObjectStorage(row.storage)) throw ApiError.notFound('Attachment not found')
+  const object = await readAttachmentObjectStream(
+    c.env,
+    row.storage,
+    attachmentObjectKey({ user_id: row.user_id, id: row.id, mime: row.mime, filename: row.filename }),
+  )
+  if (!object) throw ApiError.notFound('Attachment data is missing')
+  // 元数据层面的完整性检查是 O(1)，不做逐字节哈希。
+  if (object.size !== null && object.size !== row.size) {
+    await object.body.cancel().catch(() => {})
+    throw new Error(`Attachment size does not match: ${row.filename}`)
+  }
+  if (object.metadata?.sha256 && object.metadata.sha256 !== row.sha256) {
+    await object.body.cancel().catch(() => {})
+    throw new Error(`Attachment checksum metadata does not match: ${row.filename}`)
+  }
+  return new Response(object.body as BodyInit, {
+    headers: {
+      'Content-Type': row.mime,
+      'Content-Length': String(row.size),
+      'X-Inkstone-Sha256': row.sha256,
+      'Cache-Control': 'private, no-store',
+    },
+  })
 })
 
 
