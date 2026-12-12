@@ -1363,7 +1363,6 @@ console.log('[registration toggle]')
       bucket: 'owner-backup',
       prefix: '',
       pathStyle: true,
-      mode: 'archive',
     },
     secret: { accessKeyId: 'owner-key', secretAccessKey: 'owner-secret' },
   })
@@ -1382,7 +1381,6 @@ console.log('[registration toggle]')
           url: 'https://dav.example.com/backups',
           username: 'owner',
           prefix: '',
-          mode: 'archive',
         },
       })
     : null

@@ -11,7 +11,6 @@ import {
   replaceTagInContent,
 } from '@shared/markdown-utils'
 import type {
-  BackupMode,
   BackupRun,
   BackupTarget,
   BackupTargetConfig,
@@ -1433,7 +1432,6 @@ function createBackupTarget(input: BackupTargetInput): BackupTarget {
 }
 
 function demoBackupConfig(input: BackupTargetInput): BackupTargetConfig {
-  const mode: BackupMode = input.config.mode === 'mirror' ? 'mirror' : 'archive'
   return input.type === 's3'
     ? {
         endpoint: input.config.endpoint ?? '',
@@ -1441,13 +1439,11 @@ function demoBackupConfig(input: BackupTargetInput): BackupTargetConfig {
         bucket: input.config.bucket ?? '',
         prefix: input.config.prefix ?? '',
         pathStyle: input.config.pathStyle ?? true,
-        mode,
       }
     : {
         url: input.config.url ?? '',
         username: input.config.username ?? '',
         prefix: input.config.prefix ?? '',
-        mode,
       }
 }
 
@@ -1496,6 +1492,7 @@ function exportBundle(state: DemoState): ExportBundle {
   }
 }
 
+/** 与真实 Worker 一致：JSON 直出，ZIP 由 demo 自己打包（数据都在内存里）。 */
 async function exportResponse(state: DemoState, format: 'json' | 'zip'): Promise<Response> {
   const baseBundle = exportBundle(state)
   const encoder = new TextEncoder()

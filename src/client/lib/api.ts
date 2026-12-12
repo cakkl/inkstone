@@ -229,37 +229,11 @@ async function fetchDownload(path: string, fallbackName: string): Promise<{ resp
   return { response, filename }
 }
 
-async function saveDownload(format: 'json' | 'zip'): Promise<void> {
-  if (format === 'zip') {
-    const picker = (window as Window & {
-      showSaveFilePicker?: (options: {
-        suggestedName: string
-        types: Array<{ description: string; accept: Record<string, string[]> }>
-      }) => Promise<FileSystemFileHandle>
-    }).showSaveFilePicker
-    if (picker) {
-      let handle: FileSystemFileHandle
-      try {
-        handle = await picker.call(window, {
-          suggestedName: `inkstone-backup-${new Date().toISOString().replace(/[-:TZ]/g, '').slice(0, 15)}.zip`,
-          types: [{ description: 'ZIP archive', accept: { 'application/zip': ['.zip'] } }],
-        })
-      } catch (error) {
-        if ((error as Error)?.name === 'AbortError') return
-        throw error
-      }
-      const { response } = await fetchDownload('/api/export?format=zip', 'inkstone-backup.zip')
-      if (!response.body) throw new ApiError(0, 'unknown', t('api.no_network_connection'))
-      const writable = await handle.createWritable()
-      await response.body.pipeTo(writable)
-      return
-    }
-
-    const { response, filename } = await fetchDownload('/api/export?format=zip', 'inkstone-backup.zip')
-    await saveResponseDownload(response, filename)
-    return
-  }
-
+/**
+ * 只下载 JSON 导出。ZIP 走 `export-archive.ts`：组包在浏览器完成，
+ * Worker 不碰 CRC32（Free 计划 10 ms 预算撑不住）。
+ */
+async function saveJsonExport(): Promise<void> {
   const { response, filename } = await fetchDownload('/api/export?format=json', 'inkstone-export.json')
   await saveResponseDownload(response, filename)
 }
@@ -556,7 +530,8 @@ export const api = {
   },
 
   transfer: {
-    save: saveDownload,
+    /** 只导出 JSON；ZIP 见 `lib/export-archive.ts`。 */
+    save: saveJsonExport,
     /** 浏览器组包用的清单：只有元数据，字节在组包时逐条取。 */
     plan: () => request<ExportPlan>('/api/export/plan', { timeoutMs: 0 }),
     import: (

@@ -330,7 +330,6 @@ function pickSecret(body: BackupTargetInput): Record<string, string> {
 
 function normalizeConfig(body: BackupTargetInput): Record<string, unknown> {
   const c = body.config ?? {}
-  const mode = 'archive'
   if (body.type === 's3') {
     return {
       endpoint: str(c.endpoint),
@@ -338,14 +337,12 @@ function normalizeConfig(body: BackupTargetInput): Record<string, unknown> {
       bucket: str(c.bucket),
       prefix: normalizeBackupPrefix(str(c.prefix)),
       pathStyle: c.pathStyle !== false,
-      mode,
     }
   }
   return {
     url: str(c.url),
     username: str(c.username),
     prefix: normalizeBackupPrefix(str(c.prefix)),
-    mode,
   }
 }
 
@@ -406,9 +403,6 @@ function validateInputShape(body: Partial<BackupTargetInput>): void {
     (!body.secret || typeof body.secret !== 'object' || Array.isArray(body.secret))
   ) {
     throw ApiError.badRequest('secret must be an object')
-  }
-  if (body.config?.mode !== undefined && body.config.mode !== 'archive' && body.config.mode !== 'mirror') {
-    throw ApiError.badRequest('mode must be archive or mirror')
   }
   for (const [key, value] of Object.entries(body.secret ?? {})) {
     if (!['password', 'accessKeyId', 'secretAccessKey'].includes(key)) {

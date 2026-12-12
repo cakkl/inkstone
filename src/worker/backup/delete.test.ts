@@ -6,8 +6,8 @@ import type { S3Config, WebdavConfig } from '@shared/types'
 const mocks = vi.hoisted(() => ({ awsFetch: vi.fn() }))
 vi.mock('aws4fetch', () => ({ AwsClient: class { fetch = mocks.awsFetch } }))
 const archive = 'backups/inkstone-backup-20261004-000000-000.zip'
-const s3: S3Config = { endpoint: 'https://storage.example.com', bucket: 'notes', region: 'auto', prefix: 'inkstone', pathStyle: true, mode: 'archive' }
-const dav: WebdavConfig = { url: 'https://dav.example.com/root/', username: 'user', prefix: 'inkstone', mode: 'archive' }
+const s3: S3Config = { endpoint: 'https://storage.example.com', bucket: 'notes', region: 'auto', prefix: 'inkstone', pathStyle: true }
+const dav: WebdavConfig = { url: 'https://dav.example.com/root/', username: 'user', prefix: 'inkstone' }
 let fetchMock: ReturnType<typeof vi.fn>
 
 beforeEach(() => {

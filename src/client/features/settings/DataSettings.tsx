@@ -69,7 +69,7 @@ export function DataSettings() {
                     await exportBackup();
                     return;
                 }
-                await api.transfer.save(format);
+                await api.transfer.save();
             }
             catch (error) {
                 toast({

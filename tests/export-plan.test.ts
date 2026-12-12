@@ -113,10 +113,9 @@ describe('browser export plan', () => {
     expect(new TextDecoder().decode(bytes)).toContain('正正正')
   })
 
-  it('does not exceed the single-request export budget for a plan alone', async () => {
+  it('keeps the plan small no matter how large the snapshot is', async () => {
     vi.stubGlobal('crypto', webcrypto)
-    // 清单本身不含字节，因此即使超过 ZIP 上限也应当构建成功——
-    // 这正是 B 方案要解开 C 期限制的地方。
+    // 清单不含笔记与附件的字节，所以快照再大清单也只是一份元数据。
     const { env } = harness(40, 40_000)
     const snapshot = await buildSnapshot(env, 'u1')
     expect(snapshot.bytes).toBeGreaterThan(LIMITS.exportArchiveMaxBytes)

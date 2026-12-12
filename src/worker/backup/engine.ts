@@ -1,4 +1,4 @@
-import { LIMITS, mergeSettings } from '@shared/constants'
+import { mergeSettings } from '@shared/constants'
 import { truncateText } from '@shared/text-utils'
 import type {
   BackupRun,
@@ -10,14 +10,38 @@ import type {
 } from '@shared/types'
 import type { Env } from '../env'
 import { decryptSecret } from '../lib/crypto'
+import { ApiError } from '../lib/errors'
 import { newId } from '../lib/id'
 import { acquireLease } from '../lib/lease'
-import { buildSnapshot, exportOverflowMessage, snapshotExportOverflow, type Snapshot } from './snapshot'
-import { friendlyError, isTransientBackupError } from './common'
+import { buildSnapshot, type Snapshot } from './snapshot'
+import { backupRunDir, backupSnapshotFiles } from './archive'
+import { friendlyError, isTransientBackupError, fitsInOneRun } from './common'
 import { forEachConcurrent } from './concurrency'
-import { s3Deliver, s3DeleteArchive, s3Test, type S3Secret } from './s3'
-import { webdavDeliver, webdavDeleteArchive, webdavTest, type WebdavSecret } from './webdav'
-import { retainSuccessfulBackup } from './retention'
+import {
+  buildBackupPlan,
+  createRunTasks,
+  persistRun,
+  planTooLarge,
+  saveRunPlan,
+  updateTargetStates,
+} from './progress'
+import {
+  s3DeliverFiles,
+  s3DeleteArchive,
+  s3ListBackups,
+  s3ListDirFiles,
+  s3Test,
+  type S3Secret,
+} from './s3'
+import {
+  webdavDeliverFiles,
+  webdavDeleteArchive,
+  webdavListBackups,
+  webdavListDirFiles,
+  webdavTest,
+  type WebdavSecret,
+} from './webdav'
+import { pruneOldBackups, recordSuccessfulBackup } from './retention'
 
 export interface TargetRow {
   id: string
@@ -74,6 +98,15 @@ export interface RunOptions {
 
 
 export async function runBackup(env: Env, userId: string, options: RunOptions): Promise<BackupRun> {
+  // 分片备份的租约只覆盖「落盘 + 起跑」这一段，剩下的由闹钟推进，
+  // 所以必须额外挡住「上一轮还没跑完就再点一次」。
+  const active = await env.DB.prepare(
+    `SELECT 1 AS active FROM backup_tasks WHERE user_id = ?1 LIMIT 1`,
+  ).bind(userId).first<{ active: number }>()
+  if (active) {
+    throw ApiError.conflict('A backup is still running. Wait for it to finish')
+  }
+
   const release = await acquireLease(
     env.DB,
     `snapshot_lock:${userId}`,
@@ -154,34 +187,9 @@ async function runBackupUnlocked(
   const user = await env.DB.prepare(`SELECT settings FROM users WHERE id = ?1`).bind(userId).first<{ settings: string }>()
   const retentionCount = mergeSettings(user ? safeParse(user.settings) : {}).backup.retentionCount
 
-  // 预检：Free 计划单次调用只有 10 ms CPU。超限时不去尝试打包——
-  // 打包被 exceededCpu 杀掉会连同失败记录一起丢失，用户在设置里看不到任何原因。
-  const overflow = snapshotExportOverflow(snapshot)
-  if (overflow !== null) {
-    const message = truncateText(exportOverflowMessage(overflow), 1000)
-    const results: BackupTargetResult[] = targets.map((target) => ({
-      targetId: target.id,
-      targetName: target.name,
-      targetType: target.type,
-      ok: false,
-      files: 0,
-      bytes: 0,
-      ms: Date.now() - startedAt,
-      error: message,
-    }))
-    const skipped: BackupRun = {
-      id: runId,
-      trigger: options.trigger,
-      status: 'failed',
-      startedAt,
-      finishedAt: Date.now(),
-      noteCount: snapshot.noteCount,
-      fileCount: 0,
-      bytes: 0,
-      results,
-    }
-    await recordOutcomeSafely(env, userId, skipped, targets)
-    return skipped
+  const files = backupSnapshotFiles(snapshot)
+  if (!fitsInOneRun(files.length)) {
+    return await startChunkedRun(env, userId, runId, startedAt, options.trigger, targets, snapshot)
   }
 
   const results = new Array<BackupTargetResult>(targets.length)
@@ -204,6 +212,98 @@ async function runBackupUnlocked(
 
   await recordOutcomeSafely(env, userId, run, targets)
   return run
+}
+
+/**
+ * 一次调用发不完所有上传请求时，把计划与进度落盘后立刻返回 running，
+ * 剩下由 `BackupRunner` 的闹钟一批批推进。
+ */
+async function startChunkedRun(
+  env: Env,
+  userId: string,
+  runId: string,
+  startedAt: number,
+  trigger: 'manual' | 'cron',
+  targets: readonly TargetRow[],
+  snapshot: Snapshot,
+): Promise<BackupRun> {
+  const fail = async (message: string): Promise<BackupRun> => {
+    const text = truncateText(message, 1000)
+    const results: BackupTargetResult[] = targets.map((target) => ({
+      targetId: target.id,
+      targetName: target.name,
+      targetType: target.type,
+      ok: false,
+      files: 0,
+      bytes: 0,
+      ms: Date.now() - startedAt,
+      error: text,
+    }))
+    const failed: BackupRun = {
+      id: runId,
+      trigger,
+      status: 'failed',
+      startedAt,
+      finishedAt: Date.now(),
+      noteCount: snapshot.noteCount,
+      fileCount: 0,
+      bytes: 0,
+      results,
+    }
+    await recordOutcomeSafely(env, userId, failed, targets)
+    return failed
+  }
+
+  if (!env.BACKUP_RUNNER) return await fail('Chunked backups are unavailable on this deployment')
+
+  const plan = await buildBackupPlan(snapshot)
+  if (planTooLarge(plan)) {
+    return await fail('This account has too many notes to back up in batches. Remove some notes first.')
+  }
+
+  const running: BackupRun = {
+    id: runId,
+    trigger,
+    status: 'running',
+    startedAt,
+    finishedAt: null,
+    noteCount: snapshot.noteCount,
+    fileCount: 0,
+    bytes: 0,
+    results: targets.map((target) => ({
+      targetId: target.id,
+      targetName: target.name,
+      targetType: target.type,
+      ok: false,
+      files: 0,
+      bytes: 0,
+      ms: 0,
+      error: null,
+    })),
+  }
+
+  try {
+    await env.DB.prepare(
+      `INSERT INTO backup_runs (id, user_id, trigger, status, started_at, finished_at,
+         note_count, file_count, bytes, detail)
+       VALUES (?1, ?2, ?3, 'running', ?4, NULL, ?5, 0, 0, ?6)`,
+    ).bind(runId, userId, trigger, startedAt, snapshot.noteCount, JSON.stringify(running.results)).run()
+    await createRunTasks(env, {
+      runId,
+      userId,
+      targets: targets.map((target) => ({ id: target.id, name: target.name, type: target.type })),
+    })
+    await saveRunPlan(env, runId, plan)
+    await env.BACKUP_RUNNER.get(env.BACKUP_RUNNER.idFromName(runId)).fetch('https://backup-runner/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ runId }),
+    })
+  } catch (error) {
+    return await fail(`Could not start the batch backup: ${friendlyError(error)}`)
+  }
+
+  return running
 }
 
 async function deliverToTarget(
@@ -232,19 +332,34 @@ async function deliverToTarget(
       const controller = new AbortController()
       const timer = setTimeout(() => controller.abort(), targetTimeoutMs(snapshot))
       try {
+        const runDir = backupRunDir(snapshot)
+        const runFiles = backupSnapshotFiles(snapshot)
         const outcome =
           target.type === 's3'
-            ? await s3Deliver(config, secret, snapshot, controller.signal)
-            : await webdavDeliver(config, secret, snapshot, controller.signal)
+            ? await s3DeliverFiles(config, secret, snapshot, runDir, controller.signal)
+            : await webdavDeliverFiles(config, secret, snapshot, runDir, controller.signal)
         let warning: string | undefined
         try {
-          const cleanupSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)])
-          await retainSuccessfulBackup(env.DB, target, snapshot, retentionCount, (path) => {
-            const signal = AbortSignal.any([cleanupSignal, AbortSignal.timeout(10_000)])
-            return target.type === 's3'
-              ? s3DeleteArchive(config, secret, path, signal)
-              : webdavDeleteArchive(config, secret, path, signal)
+          await recordSuccessfulBackup(env.DB, target, snapshot, runDir, runFiles.map((file) => file.path))
+          const cleanup = AbortSignal.any([controller.signal, AbortSignal.timeout(60_000)])
+          const signal = () => AbortSignal.any([cleanup, AbortSignal.timeout(10_000)])
+          const isS3 = target.type === 's3'
+          const pruned = await pruneOldBackups(env.DB, target, retentionCount, {
+            listBackups: () => isS3
+              ? s3ListBackups(config, secret, signal())
+              : webdavListBackups(config, secret, signal()),
+            listFiles: (dir) => isS3
+              ? s3ListDirFiles(config, secret, dir, signal())
+              : webdavListDirFiles(config, secret, dir, signal()),
+            remove: (path) => isS3
+              ? s3DeleteArchive(config, secret, path, signal())
+              : webdavDeleteArchive(config, secret, path, signal()),
           })
+          // 单次调用删不完很常见（6 个 68 文件的旧目录要 400+ 个子请求）。
+          // 续跑路径会交给 DO 闹钟继续；这里只能如实告知。
+          if (pruned.more) {
+            warning = 'Old backup cleanup will continue after the next successful backup'
+          }
         } catch (error) {
           warning = truncateText(friendlyError(error), 1000)
         }
@@ -288,33 +403,6 @@ async function loadTargets(env: Env, userId: string, ids?: string[]): Promise<Ta
   return results.filter((t) => wanted.has(t.id))
 }
 
-async function persistRun(env: Env, userId: string, run: BackupRun, note?: string): Promise<void> {
-  const detail = JSON.stringify(note ? [{ error: note }, ...run.results] : run.results)
-  await env.DB.batch([
-    env.DB.prepare(
-      `INSERT INTO backup_runs (id, user_id, trigger, status, started_at, finished_at,
-         note_count, file_count, bytes, detail)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)`,
-    ).bind(
-      run.id,
-      userId,
-      run.trigger,
-      run.status,
-      run.startedAt,
-      run.finishedAt,
-      run.noteCount,
-      run.fileCount,
-      run.bytes,
-      detail,
-    ),
-    env.DB.prepare(
-      `DELETE FROM backup_runs WHERE id IN (
-         SELECT id FROM backup_runs WHERE user_id = ?1 ORDER BY started_at DESC, id DESC LIMIT -1 OFFSET ?2
-       )`,
-    ).bind(userId, LIMITS.backupRunsKept),
-  ])
-}
-
 async function persistRunSafely(
   env: Env,
   userId: string,
@@ -340,28 +428,6 @@ async function recordOutcomeSafely(
   } catch (error) {
     console.error('[inkstone] Backup completed, but writing target state failed:', run.id, error)
   }
-}
-
-async function updateTargetStates(
-  env: Env,
-  userId: string,
-  results: BackupTargetResult[],
-  targets: readonly TargetRow[],
-): Promise<void> {
-  const now = Date.now()
-  if (!results.length) return
-  const targetVersions = new Map(targets.map((target) => [target.id, target.updated_at]))
-  await env.DB.batch(
-    results.flatMap((result) => {
-      const targetVersion = targetVersions.get(result.targetId)
-      return targetVersion === undefined ? [] : [
-        env.DB.prepare(
-          `UPDATE backup_targets SET last_run_at = ?1, last_status = ?2, last_error = ?3, updated_at = ?1
-             WHERE id = ?4 AND user_id = ?5 AND updated_at = ?6`,
-        ).bind(now, result.ok ? 'success' : 'failed', result.error, result.targetId, userId, targetVersion),
-      ]
-    }),
-  )
 }
 
 export async function testTarget(

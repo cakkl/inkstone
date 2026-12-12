@@ -16,6 +16,7 @@ import { normalizeRepeatedOAuthResource } from './lib/oauth-request'
 
 export { SyncHub } from './realtime/sync-hub'
 export { CredentialVault } from './durable/credential-vault'
+export { BackupRunner } from './durable/backup-runner'
 
 // Codex CLI drops the `iss` callback parameter while its rmcp
 // dependency enforces it whenever the authorization server advertises

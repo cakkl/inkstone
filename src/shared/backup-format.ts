@@ -47,6 +47,15 @@ export interface MarkdownBackupSummaryEntry {
   updatedAt: number
 }
 
+/** 标签与笔记的关联由正文 `#tag` 派生，这里只需记「名字 → 颜色 / 是否手动」。 */
+export interface MarkdownBackupTagEntry {
+  name: string
+  /** `#rrggbb`；未设置颜色时为 null。 */
+  color: string | null
+  /** 用户手动创建（而非从正文自动推断）的标签。 */
+  isManual: boolean
+}
+
 export interface MarkdownBackupManifest {
   format: typeof MARKDOWN_BACKUP_FORMAT
   version: MarkdownBackupVersion
@@ -57,6 +66,8 @@ export interface MarkdownBackupManifest {
   attachments: MarkdownBackupAttachmentEntry[]
   /** 可选：旧备份没有该字段，按空数组处理。 */
   summaries?: MarkdownBackupSummaryEntry[]
+  /** 可选：旧备份没有该字段，按空数组处理。 */
+  tags?: MarkdownBackupTagEntry[]
 }
 
 const HASH_RE = /^[0-9a-f]{64}$/
@@ -199,6 +210,23 @@ export function parseMarkdownBackupManifest(value: unknown): MarkdownBackupManif
   }
   if (notes.some((note) => note.attachmentHashes.some((hash) => !hashes.has(hash)))) return null
 
+  const tags: MarkdownBackupTagEntry[] = []
+  const tagNames = new Set<string>()
+  if (value.tags !== undefined) {
+    if (!Array.isArray(value.tags) || value.tags.length > LIMITS.backupTagsMax) return null
+    for (const raw of value.tags) {
+      if (!isRecord(raw)) return null
+      const name = typeof raw.name === 'string' ? raw.name : null
+      if (name === null || name.length > LIMITS.tagNameMaxLength || !isBackupTagName(name)) return null
+      const key = name.toLocaleLowerCase()
+      if (tagNames.has(key)) return null
+      if (raw.color !== null && (typeof raw.color !== 'string' || !/^#[0-9a-f]{6}$/i.test(raw.color))) return null
+      if (typeof raw.isManual !== 'boolean') return null
+      tagNames.add(key)
+      tags.push({ name, color: raw.color, isManual: raw.isManual })
+    }
+  }
+
   const summaries: MarkdownBackupSummaryEntry[] = []
   const summarized = new Set<string>()
   if (value.summaries !== undefined) {
@@ -239,6 +267,7 @@ export function parseMarkdownBackupManifest(value: unknown): MarkdownBackupManif
     notes,
     attachments,
     ...(value.summaries === undefined ? {} : { summaries }),
+    ...(value.tags === undefined ? {} : { tags }),
   }
 }
 
@@ -265,6 +294,11 @@ function isBackupFolderName(value: unknown): value is string {
     value.length <= LIMITS.folderNameMaxLength &&
     value.trim() === value &&
     !/[\u0000-\u001f/\\]/.test(value)
+}
+
+/** 标签名与正文里的 `#tag` 同构：非空、不含空白与 `#`、前后不留空。 */
+export function isBackupTagName(value: string): boolean {
+  return value.length > 0 && value.trim() === value && !/[\s#\u0000-\u001f]/.test(value)
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

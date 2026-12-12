@@ -113,6 +113,16 @@ export function translateServiceMessage(message: string | null | undefined): str
     if (match)
         return t('backup.service.cleanup_failed', { status: match[1] });
     if (message === 'Old backup cleanup will continue after the next successful backup') return t('backup.service.cleanup_pending');
+    // S3/WebDAV 的错误形如 `HTTP 403 · 提示 · 服务端原文 (路径)`。
+    // 只保留 HTTP 状态会丢掉最有用的一句（比如「检查 secret access key」），
+    // 所以把提示与服务端原文一并带给用户。
+    match = /^HTTP\s+(\d{3})\s*(?:·\s*([\s\S]+))?$/i.exec(message);
+    if (match) {
+      const detail = (match[2] ?? '').replace(/\s*\([^)]*\)\s*$/, '').trim()
+      return detail
+        ? t('backup.service.http_error_with_detail', { status: match[1], detail })
+        : t('backup.service.http_error', { status: match[1] })
+    }
     const http = /HTTP\s+\d{3}/i.exec(message)?.[0];
     return `${t('backup.error.storage_service')}${http ? ` (${http})` : ''}`;
 }

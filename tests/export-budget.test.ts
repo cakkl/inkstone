@@ -2,19 +2,12 @@ import { webcrypto } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { describe, expect, it, vi } from 'vitest'
 import { SCHEMA_STATEMENTS } from '../src/worker/db/schema'
-import {
-  buildJsonExport,
-  exportOverflowMessage,
-  snapshotExportOverflow,
-} from '../src/worker/backup/snapshot'
+import { buildJsonExport, exportOverflowMessage, snapshotExportOverflow } from '../src/worker/backup/snapshot'
 import { ApiError } from '../src/worker/lib/errors'
 import { LIMITS } from '../src/shared/constants'
 import type { Env } from '../src/worker/env'
 
-/**
- * 超过 `exportArchiveMaxBytes` 继续打包会被 exceededCpu 杀掉，且失败记录也写不进去，
- * 所以必须在打包前拒绝。
- */
+/** 超过 `exportArchiveMaxBytes` 继续打包会被 exceededCpu 杀掉，且失败记录也写不进去。 */
 describe('export budget guard', () => {
   it('lets a snapshot at the limit through', () => {
     expect(snapshotExportOverflow({ bytes: LIMITS.exportArchiveMaxBytes })).toBeNull()

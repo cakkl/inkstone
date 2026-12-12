@@ -30,13 +30,13 @@ beforeEach(() => {
   vi.useFakeTimers()
   vi.clearAllMocks()
   mocks.release.renew.mockResolvedValue(true)
-  mocks.buildSnapshot.mockResolvedValue({})
+  mocks.buildSnapshot.mockResolvedValue({ bytes: 1 })
   completed = []
   vi.stubGlobal('FixedLengthStream', class extends TransformStream {
     constructor(_length: bigint) { super() }
   })
   const stream = new ReadableStream<Uint8Array>({ start(controller) { source = controller } })
-  mocks.createBackupArchive.mockReturnValue({ stream, byteLength: 1n, filename: 'export.zip' })
+  mocks.createBackupArchive.mockReturnValue({ stream, byteLength: 1n, byteLengthNumber: 1, filename: 'export.zip' })
   vi.spyOn(console, 'error').mockImplementation(() => {})
 })
 

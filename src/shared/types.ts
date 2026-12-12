@@ -506,7 +506,6 @@ export type RealtimeMessage =
 
 
 export type BackupTargetType = 'webdav' | 's3'
-export type BackupMode = 'archive' | 'mirror'
 
 export interface S3Config {
   endpoint: string
@@ -514,14 +513,12 @@ export interface S3Config {
   bucket: string
   prefix: string
   pathStyle: boolean
-  mode: BackupMode
 }
 
 export interface WebdavConfig {
   url: string
   username: string
   prefix: string
-  mode: BackupMode
 }
 
 export type BackupTargetConfig = S3Config | WebdavConfig

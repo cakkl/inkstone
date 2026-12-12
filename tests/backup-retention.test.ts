@@ -3,20 +3,82 @@ import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { SCHEMA_STATEMENTS } from '../src/worker/db/schema'
 import type { TargetRow } from '../src/worker/backup/engine'
-import { retainSuccessfulBackup } from '../src/worker/backup/retention'
+import {
+  pruneOldBackups,
+  recordSuccessfulBackup,
+  type RemoteBackupLayout,
+} from '../src/worker/backup/retention'
+
+/**
+ * 旧备份清理以**远端实际目录**为真相，不以 `backup_archives` 记账：
+ * 记账会漂移（`retentionCount = 0` 期间的 run 从未登记，改成 7 后成了孤儿）。
+ */
 
 let sqlite: DatabaseSync
 let db: D1Database
-const target = { id: 'target', user_id: 'user', type: 'webdav', config: '{"url":"https://dav.example.com/","prefix":"notes"}' } as TargetRow
-const snapshot = (day: number) => ({ stamp: `202610${String(day).padStart(2, '0')}-000000-000`, createdAt: new Date(Date.UTC(2026, 9, day)) })
-const path = (day: number) => `backups/inkstone-backup-${snapshot(day).stamp}.zip`
+const target = {
+  id: 'target',
+  user_id: 'user',
+  type: 'webdav',
+  name: 'Test',
+  config: '{"url":"https://dav.example.com/","prefix":"notes"}',
+  updated_at: 1,
+} as TargetRow
+
+const stamp = (day: number) => `202610${String(day).padStart(2, '0')}-000000-000`
+const runDir = (day: number) => `backups/${stamp(day)}`
+const filesOf = (day: number, count = 3) =>
+  Array.from({ length: count }, (_, index) => `${runDir(day)}/notes/n${index}.md`)
+
+/**
+ * 模拟远端。目录必须单独跟踪：真实 WebDAV 删空后目录仍在、仍会被 `listBackups` 列出，
+ * 只按文件路径反推目录会让「空目录」凭空消失，测不出目录删除逻辑。
+ */
+function makeRemote(files: string[] = [], dirs: string[] = []) {
+  const fileSet = new Set(files)
+  const dirSet = new Set(dirs)
+  const removed: string[] = []
+  const layout: RemoteBackupLayout = {
+    listBackups: async () => [...dirSet].filter((dir) => dir.startsWith('backups/') && !dir.slice(8).includes('/')),
+    listFiles: async (dir) => [...fileSet].filter((path) => path.startsWith(`${dir}/`)),
+    remove: async (path) => {
+      removed.push(path)
+      fileSet.delete(path)
+      dirSet.delete(path)
+    },
+  }
+  return { layout, removed, files: fileSet, dirs: dirSet }
+}
+
+function seedRemote(dayCount: number, filesPerDir = 3) {
+  const files: string[] = []
+  const dirs: string[] = []
+  for (let day = 1; day <= dayCount; day++) {
+    dirs.push(runDir(day))
+    files.push(...filesOf(day, filesPerDir))
+  }
+  return makeRemote(files, dirs)
+}
+
+/** 反复调用直到没有剩余，模拟 DO 闹钟一轮轮推进。 */
+async function pruneUntilDone(keep: number, remote: RemoteBackupLayout, maxRounds = 40) {
+  let rounds = 0
+  let deleted = 0
+  for (; rounds < maxRounds; rounds++) {
+    const result = await pruneOldBackups(db, target, keep, remote)
+    deleted += result.deleted
+    if (!result.more) return { rounds: rounds + 1, deleted }
+  }
+  throw new Error(`cleanup did not converge in ${maxRounds} rounds`)
+}
 
 beforeEach(() => {
   vi.stubGlobal('crypto', webcrypto)
   sqlite = new DatabaseSync(':memory:')
   sqlite.exec(SCHEMA_STATEMENTS.join(';'))
-  sqlite.prepare('INSERT INTO backup_targets (id, user_id, type, name, config, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, 1)')
-    .run(target.id, target.user_id, target.type, 'Test', target.config)
+  sqlite.prepare(
+    'INSERT INTO backup_targets (id, user_id, type, name, config, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, 1)',
+  ).run(target.id, target.user_id, target.type, 'Test', target.config)
   db = {
     prepare(sql: string) {
       const statement = sqlite.prepare(sql)
@@ -34,84 +96,113 @@ beforeEach(() => {
 })
 afterEach(() => { sqlite.close(); vi.unstubAllGlobals() })
 
-async function seed() {
-  for (let day = 1; day <= 3; day++) await retainSuccessfulBackup(db, target, snapshot(day), 100, vi.fn())
-}
-const rows = () => sqlite.prepare('SELECT archive_path FROM backup_archives ORDER BY created_at').all().map(row => row.archive_path)
+const archiveRows = () =>
+  sqlite.prepare('SELECT archive_path FROM backup_archives ORDER BY archive_path').all().map((r) => String(r.archive_path))
 
-describe('successful backup retention', () => {
-  it('migrates an existing database additively and idempotently', () => {
-    const statements = SCHEMA_STATEMENTS.filter(statement => statement.includes('backup_archives'))
-    sqlite.exec('DROP TABLE backup_archives')
-    sqlite.exec(statements.join(';'))
-    sqlite.exec(statements.join(';'))
-    expect(sqlite.prepare('SELECT COUNT(*) AS count FROM backup_targets').get()?.count).toBe(1)
-    expect(rows()).toEqual([])
+describe('recording a successful backup', () => {
+  it('records the run directory with its file list', async () => {
+    await recordSuccessfulBackup(db, target, { stamp: stamp(1), createdAt: new Date() }, runDir(1), [
+      'manifest.json',
+      'COMPLETE',
+      'notes/a.md',
+    ])
+    const row = sqlite.prepare('SELECT archive_path, archive_files FROM backup_archives').get()!
+    expect(row.archive_path).toBe(runDir(1))
+    expect(JSON.parse(String(row.archive_files))).toEqual(['manifest.json', 'COMPLETE', 'notes/a.md'])
   })
-  it('keeps unlimited backups without adding records or making delete requests', async () => {
-    const remove = vi.fn()
-    await seed()
-    await retainSuccessfulBackup(db, target, snapshot(4), 0, remove)
-    expect(remove).not.toHaveBeenCalled()
-    expect(rows()).toEqual([path(1), path(2), path(3)])
+
+  /** 之前 `keep <= 0` 时直接 return 不登记，导致改设置后这些 run 成了盲区。 */
+  it('records runs even when cleanup is disabled', async () => {
+    await recordSuccessfulBackup(db, target, { stamp: stamp(1), createdAt: new Date() }, runDir(1), filesOf(1).map((p) => p.slice(runDir(1).length + 1)))
+    expect(archiveRows()).toEqual([runDir(1)])
   })
-  it('keeps the latest successful copies and deletes only tracked excess archives', async () => {
-    await seed()
-    const remove = vi.fn(async (_path: string) => {})
-    await retainSuccessfulBackup(db, target, snapshot(4), 2, remove)
-    expect(remove.mock.calls.map(call => call[0])).toEqual([path(2), path(1)])
-    expect(rows()).toEqual([path(3), path(4)])
-    await retainSuccessfulBackup(db, target, snapshot(4), 2, remove)
-    expect(remove).toHaveBeenCalledTimes(2)
+
+  it('skips recording when the target was removed during upload', async () => {
+    sqlite.prepare('DELETE FROM backup_targets').run()
+    await recordSuccessfulBackup(db, target, { stamp: stamp(1), createdAt: new Date() }, runDir(1), ['manifest.json'])
+    expect(archiveRows()).toEqual([])
   })
-  it('preserves failed deletions for retry and never deletes the new successful archive', async () => {
-    await seed()
-    await expect(retainSuccessfulBackup(db, target, snapshot(4), 1, vi.fn(async () => { throw Error('HTTP 403') }))).rejects.toThrow('HTTP 403')
-    expect(rows()).toEqual([path(1), path(2), path(3), path(4)])
-    const remove = vi.fn(async (_path: string) => {})
-    await retainSuccessfulBackup(db, target, snapshot(4), 1, remove)
-    expect(rows()).toEqual([path(4)])
-    expect(remove.mock.calls.map(call => call[0])).not.toContain(path(4))
+})
+
+describe('pruning old backups', () => {
+  it('deletes every file of the excess run and the folder itself', async () => {
+    const remote = seedRemote(3)
+    await pruneUntilDone(2, remote.layout)
+
+    expect(remote.removed.filter((path) => path !== runDir(1)).sort()).toEqual(filesOf(1).sort())
+    expect(remote.removed).toContain(runDir(1))
   })
-  it('isolates destinations after a target path changes', async () => {
-    await seed()
-    const changed = { ...target, config: '{"url":"https://dav.example.com/","prefix":"new"}' }
-    sqlite.prepare('UPDATE backup_targets SET config = ?').run(changed.config)
-    const remove = vi.fn(async (_path: string) => {})
-    await retainSuccessfulBackup(db, changed, snapshot(4), 1, remove)
-    expect(remove).not.toHaveBeenCalled()
-    expect(rows()).toEqual([path(1), path(2), path(3), path(4)])
+
+  it('never deletes a run that is within the keep window', async () => {
+    const remote = seedRemote(3)
+    await pruneUntilDone(1, remote.layout)
+    expect(remote.files.has(`${runDir(3)}/notes/n0.md`)).toBe(true)
   })
-  it('does not clean up a target removed or changed during upload', async () => {
-    await seed()
-    sqlite.exec('DELETE FROM backup_targets')
-    const remove = vi.fn(async (_path: string) => {})
-    await retainSuccessfulBackup(db, target, snapshot(4), 1, remove)
-    expect(remove).not.toHaveBeenCalled()
+
+  /**
+   * 真机回归：13 个 68 文件的目录，删 6 个需要 400+ 个子请求，单次调用最多 50。
+   * 清理必须能跨调用续跑，否则「立刻备份」永远清不完。
+   */
+  it('makes progress across many calls when the backlog is far larger than one call', async () => {
+    const remote = seedRemote(13, 68)
+    const { rounds, deleted } = await pruneUntilDone(7, remote.layout)
+
+    expect(rounds).toBeGreaterThan(1)
+    // 68 × 6 = 408 个数据文件 + 6 个目录。
+    expect(deleted).toBe(414)
+    expect(remote.files.size).toBe(68 * 7)
   })
-  it('isolates users and targets and rejects unrelated recorded paths', async () => {
-    await seed()
-    const destination = sqlite.prepare('SELECT destination FROM backup_archives LIMIT 1').get()!.destination
-    const insert = sqlite.prepare('INSERT INTO backup_archives VALUES (?, ?, ?, ?, 1)')
-    insert.run('other-user', target.id, destination, path(1))
-    insert.run(target.user_id, 'other-target', destination, path(1))
-    insert.run(target.user_id, target.id, destination, 'backups/personal.zip')
-    const remove = vi.fn(async (_path: string) => {})
-    await retainSuccessfulBackup(db, target, snapshot(4), 1, remove)
-    expect(remove.mock.calls.map(call => call[0])).toEqual([path(3), path(2), path(1)])
-    expect(sqlite.prepare('SELECT COUNT(*) AS count FROM backup_archives').get()?.count).toBe(4)
+
+  it('reports more work in a single call when the backlog does not fit', async () => {
+    const remote = seedRemote(13, 68)
+    const first = await pruneOldBackups(db, target, 7, remote.layout)
+
+    expect(first.more).toBe(true)
+    // 单次调用最多 50 个子请求，所以一轮不可能删完 400+。
+    expect(first.deleted).toBeLessThan(50)
+    expect(first.deleted).toBeGreaterThan(0)
   })
-  it('bounds a large cleanup and continues on the next successful backup', async () => {
-    await seed()
-    const destination = sqlite.prepare('SELECT destination FROM backup_archives LIMIT 1').get()!.destination
-    const insert = sqlite.prepare('INSERT INTO backup_archives VALUES (?, ?, ?, ?, ?)')
-    for (let number = 1; number <= 60; number++) {
-      insert.run(target.user_id, target.id, destination, `backups/inkstone-backup-20250901-${String(number).padStart(6, '0')}-000.zip`, number)
+
+  /** 从未登记过的目录也要被清理（历史盲区）。 */
+  it('cleans up directories that were never recorded locally', async () => {
+    const remote = seedRemote(3)
+    expect(archiveRows()).toEqual([])
+
+    await pruneUntilDone(1, remote.layout)
+
+    expect(remote.files.size).toBe(3)
+  })
+
+  it('keeps everything when the remote has no more than keep', async () => {
+    const remote = seedRemote(2)
+    const result = await pruneOldBackups(db, target, 5, remote.layout)
+    expect(result).toEqual({ deleted: 0, more: false })
+    expect(remote.removed).toEqual([])
+  })
+
+  it('keeps everything when cleanup is disabled', async () => {
+    const remote = seedRemote(5)
+    const result = await pruneOldBackups(db, target, 0, remote.layout)
+    expect(result).toEqual({ deleted: 0, more: false })
+    expect(remote.removed).toEqual([])
+  })
+
+  it('never deletes paths outside the backup namespace', async () => {
+    const remote = makeRemote([...filesOf(1), 'notes/keep-me.md', 'backups/random-folder/file.txt'])
+    await pruneUntilDone(1, remote.layout)
+
+    expect(remote.files.has('notes/keep-me.md')).toBe(true)
+    expect(remote.files.has('backups/random-folder/file.txt')).toBe(true)
+    expect(remote.removed.every((path) => path.startsWith('backups/'))).toBe(true)
+  })
+
+  it('removes the bookkeeping row of each pruned run', async () => {
+    const remote = seedRemote(3)
+    for (let day = 1; day <= 3; day++) {
+      await recordSuccessfulBackup(db, target, { stamp: stamp(day), createdAt: new Date() }, runDir(day), ['manifest.json'])
     }
-    const remove = vi.fn(async (_path: string) => {})
-    await expect(retainSuccessfulBackup(db, target, snapshot(4), 1, remove)).rejects.toThrow('continue')
-    expect(remove).toHaveBeenCalledTimes(50)
-    await retainSuccessfulBackup(db, target, snapshot(5), 1, remove)
-    expect(rows()).toEqual([path(5)])
+    await pruneUntilDone(1, remote.layout)
+
+    expect(archiveRows()).toEqual([runDir(3)])
   })
 })

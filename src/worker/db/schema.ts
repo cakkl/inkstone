@@ -8,6 +8,7 @@ const BACKUP_ARCHIVES_TABLE = `CREATE TABLE IF NOT EXISTS backup_archives (
   target_id TEXT NOT NULL,
   destination TEXT NOT NULL,
   archive_path TEXT NOT NULL,
+  archive_files TEXT,
   created_at INTEGER NOT NULL,
   PRIMARY KEY (user_id, target_id, destination, archive_path)
 )`
@@ -191,9 +192,32 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
     note_count INTEGER NOT NULL DEFAULT 0,
     file_count INTEGER NOT NULL DEFAULT 0,
     bytes INTEGER NOT NULL DEFAULT 0,
-    detail TEXT NOT NULL DEFAULT '[]'
+    detail TEXT NOT NULL DEFAULT '[]',
+    plan TEXT
   )`,
   `CREATE INDEX IF NOT EXISTS idx_runs_user ON backup_runs(user_id, started_at DESC, id DESC)`,
+
+  // 大账号备份的续跑进度：每个目标一行，计划本身在 backup_runs.plan。
+  `CREATE TABLE IF NOT EXISTS backup_tasks (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    target_name TEXT NOT NULL,
+    target_type TEXT NOT NULL,
+    slot INTEGER NOT NULL,
+    done_files INTEGER NOT NULL DEFAULT 0,
+    files INTEGER NOT NULL DEFAULT 0,
+    bytes INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'running',
+    error TEXT,
+    warning TEXT,
+    created_at INTEGER NOT NULL,
+    finished_at INTEGER,
+    phase TEXT NOT NULL DEFAULT 'upload'
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_backup_tasks_run ON backup_tasks(run_id, slot)`,
+  `CREATE INDEX IF NOT EXISTS idx_backup_tasks_user ON backup_tasks(user_id, created_at)`,
 
   `CREATE TABLE IF NOT EXISTS shares (
     slug TEXT PRIMARY KEY,
@@ -697,7 +721,59 @@ const SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
       `ALTER TABLE note_ai_settings ADD COLUMN ai_search_enabled INTEGER NOT NULL DEFAULT 1`,
     ],
     skipIfColumnExists: { table: 'note_ai_settings', column: 'ai_enabled' },
-  },]
+  },
+  {
+    // 备份从「单个 ZIP」改为「每次运行一个目录」，清理旧备份需要知道目录里有哪些文件。
+    version: 23,
+    statements: [`ALTER TABLE backup_archives ADD COLUMN archive_files TEXT`],
+    skipIfColumnExists: { table: 'backup_archives', column: 'archive_files' },
+  },
+  {
+    // 散文件备份为每个文件发一次 PUT，大账号必须跨调用续跑，
+    // 因此把「要传哪些文件 + 传到哪了」落盘。
+    version: 24,
+    statements: [
+      `CREATE TABLE IF NOT EXISTS backup_tasks (
+         id TEXT PRIMARY KEY,
+         run_id TEXT NOT NULL,
+         user_id TEXT NOT NULL,
+         target_id TEXT NOT NULL,
+         target_name TEXT NOT NULL,
+         target_type TEXT NOT NULL,
+         slot INTEGER NOT NULL,
+         done_files INTEGER NOT NULL DEFAULT 0,
+         files INTEGER NOT NULL DEFAULT 0,
+         bytes INTEGER NOT NULL DEFAULT 0,
+         status TEXT NOT NULL DEFAULT 'running',
+         error TEXT,
+         warning TEXT,
+         created_at INTEGER NOT NULL
+       )`,
+      `CREATE INDEX IF NOT EXISTS idx_backup_tasks_run ON backup_tasks(run_id, slot)`,
+      `CREATE INDEX IF NOT EXISTS idx_backup_tasks_user ON backup_tasks(user_id, created_at)`,
+    ],
+  },
+  {
+    // 大账号的备份计划按 run 存一份，任务行只记「传到第几个」，
+    // 否则每个目标都要重复存一整份计划（几 MB × 目标数）。
+    version: 25,
+    statements: [`ALTER TABLE backup_runs ADD COLUMN plan TEXT`],
+    skipIfColumnExists: { table: 'backup_runs', column: 'plan' },
+  },
+  {
+    // 分片备份的耗时只能按「建任务 → 任务收尾」算，否则结果里的时长是 0。
+    version: 26,
+    statements: [`ALTER TABLE backup_tasks ADD COLUMN finished_at INTEGER`],
+    skipIfColumnExists: { table: 'backup_tasks', column: 'finished_at' },
+  },
+  {
+    // 旧备份清理也要跨调用续跑：删掉 6 个 68 文件的旧目录需要 400+ 个子请求，
+    // 单次调用最多 50 个，所以任务分「上传」与「清理」两个阶段。
+    version: 27,
+    statements: [`ALTER TABLE backup_tasks ADD COLUMN phase TEXT NOT NULL DEFAULT 'upload'`],
+    skipIfColumnExists: { table: 'backup_tasks', column: 'phase' },
+  },
+]
 
 const FTS_STATEMENT = `CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
   note_id,
@@ -730,8 +806,10 @@ const REQUIRED_COLUMNS: Readonly<Record<string, readonly string[]>> = {
   attachment_cleanup: ['object_key', 'user_id', 'created_at'],
   import_mappings: ['user_id', 'entity', 'source_id', 'target_id', 'updated_at'],
   backup_targets: ['id', 'user_id', 'type', 'name', 'enabled', 'config', 'secret', 'last_run_at', 'last_status', 'last_error', 'created_at', 'updated_at'],
-  backup_archives: ['user_id', 'target_id', 'destination', 'archive_path', 'created_at'],
-  backup_runs: ['id', 'user_id', 'trigger', 'status', 'started_at', 'finished_at', 'note_count', 'file_count', 'bytes', 'detail'],
+  backup_archives: ['user_id', 'target_id', 'destination', 'archive_path', 'archive_files', 'created_at'],
+  backup_tasks: ['id', 'run_id', 'user_id', 'target_id', 'target_name', 'target_type', 'slot',
+    'done_files', 'files', 'bytes', 'status', 'error', 'warning', 'created_at', 'finished_at', 'phase'],
+  backup_runs: ['id', 'user_id', 'trigger', 'status', 'started_at', 'finished_at', 'note_count', 'file_count', 'bytes', 'detail', 'plan'],
   shares: ['slug', 'note_id', 'user_id', 'password_hash', 'expires_at', 'views', 'created_at', 'include_summary'],
   share_asset_sessions: ['id', 'slug', 'password_hash', 'expires_at', 'created_at'],
   changes: ['seq', 'user_id', 'entity', 'entity_id', 'op', 'at'],
@@ -771,6 +849,7 @@ const REQUIRED_TABLES = [
   'backup_targets',
   'backup_archives',
   'backup_runs',
+  'backup_tasks',
   'shares',
   'share_asset_sessions',
   'changes',

@@ -4,6 +4,7 @@ import {
   backupManifestPath,
   backupSnapshotDir,
   completeManifestHash,
+  isBackupTagName,
   isSafeBackupPath,
   MARKDOWN_BACKUP_FORMAT,
   parseMarkdownBackupManifest,
@@ -23,9 +24,7 @@ import {
 } from '../attachments/storage'
 import {
   hasAttachmentStorage,
-  isAttachmentObjectStorage,
   readAttachmentObject,
-  readAttachmentObjectStream,
   selectAttachmentStorage,
 } from '../attachments/backend'
 import { attachmentObjectKey, type AttachmentObjectStorage } from '../attachments/keys'
@@ -44,6 +43,7 @@ import {
   buildSnapshot,
   exportOverflowMessage,
   formatStamp,
+  openAttachmentForBackup,
   openNoteForExport,
   snapshotExportOverflow,
 } from '../backup/snapshot'
@@ -188,40 +188,12 @@ transferRoutes.get('/export/attachment/:id', async (c) => {
   const userId = c.get('userId')
   const id = c.req.param('id')
   if (!isValidId(id)) throw ApiError.notFound('Attachment not found')
-  const row = await c.env.DB.prepare(
-    `SELECT id, user_id, filename, mime, size, sha256, storage FROM attachments
-      WHERE id = ?1 AND user_id = ?2`,
-  ).bind(id, userId).first<{
-    id: string
-    user_id: string
-    filename: string
-    mime: string
-    size: number
-    sha256: string
-    storage: string
-  }>()
-  if (!row) throw ApiError.notFound('Attachment not found')
-  if (!isAttachmentObjectStorage(row.storage)) throw ApiError.notFound('Attachment not found')
-  const object = await readAttachmentObjectStream(
-    c.env,
-    row.storage,
-    attachmentObjectKey({ user_id: row.user_id, id: row.id, mime: row.mime, filename: row.filename }),
-  )
-  if (!object) throw ApiError.notFound('Attachment data is missing')
-  // 元数据层面的完整性检查是 O(1)，不做逐字节哈希。
-  if (object.size !== null && object.size !== row.size) {
-    await object.body.cancel().catch(() => {})
-    throw new Error(`Attachment size does not match: ${row.filename}`)
-  }
-  if (object.metadata?.sha256 && object.metadata.sha256 !== row.sha256) {
-    await object.body.cancel().catch(() => {})
-    throw new Error(`Attachment checksum metadata does not match: ${row.filename}`)
-  }
+  const object = await openAttachmentForBackup(c.env, userId, id)
   return new Response(object.body as BodyInit, {
     headers: {
-      'Content-Type': row.mime,
-      'Content-Length': String(row.size),
-      'X-Inkstone-Sha256': row.sha256,
+      'Content-Type': object.mime,
+      'Content-Length': String(object.size),
+      'X-Inkstone-Sha256': object.sha256,
       'Cache-Control': 'private, no-store',
     },
   })
@@ -533,7 +505,20 @@ async function importBackupFileBatch(
     }
     await importBackupMarkdown(c, userId, entry, text, manifest, ctx)
   }
+  // 标签必须在笔记之后：关联由正文 `#tag` 派生，笔记落库时才建出 tags 行，
+  // 这里再补上颜色与手动标记。
+  await restoreBackupTags(c.env.DB, userId, manifest)
   await restoreBackupSummaries(c.env.DB, userId, manifest, ctx)
+}
+
+/** 备份恢复的标签入口：只补展示属性，关联已由笔记派生重建。 */
+export async function restoreBackupTags(
+  db: D1Database,
+  userId: string,
+  manifest: MarkdownBackupManifest,
+): Promise<void> {
+  if (!manifest.tags?.length) return
+  await restoreTagMetadata(db, userId, manifest.tags)
 }
 
 /** 备份恢复的摘要入口：交给共用的 restoreSummaries，映射不到目标笔记就跳过。 */
@@ -1362,17 +1347,20 @@ async function restoreTagMetadata(
   userId: string,
   rawTags: unknown[],
 ): Promise<void> {
-  const byName = new Map<string, { id: string; name: string; color: string | null }>()
+  const byName = new Map<string, { id: string; name: string; color: string | null; isManual: number }>()
   for (const raw of rawTags) {
     if (!isRecord(raw) || typeof raw.name !== 'string') continue
     const name = raw.name.trim().replace(/^#+/, '')
-    if (!name || name.length > LIMITS.tagNameMaxLength || /[\s#]/.test(name)) continue
+    if (name.length > LIMITS.tagNameMaxLength || !isBackupTagName(name)) continue
     byName.set(name.toLocaleLowerCase(), {
       id: newId(),
       name,
+      // 与备份侧一致存小写，保证「备份 → 恢复 → 再备份」字节不变。
       color: typeof raw.color === 'string' && /^#[0-9a-f]{6}$/i.test(raw.color.trim())
-        ? raw.color.trim()
+        ? raw.color.trim().toLowerCase()
         : null,
+      // JSON 导出没有这个字段：沿用「导入即视为手动创建」的旧行为。
+      isManual: raw.isManual === undefined ? 1 : raw.isManual === true ? 1 : 0,
     })
   }
   if (!byName.size) return
@@ -1383,7 +1371,8 @@ async function restoreTagMetadata(
     db.prepare(
       `INSERT INTO tags (id, user_id, name, color, is_manual, created_at)
        SELECT json_extract(j.value, '$.id'), ?2,
-              json_extract(j.value, '$.name'), json_extract(j.value, '$.color'), 1, ?3
+              json_extract(j.value, '$.name'), json_extract(j.value, '$.color'),
+              json_extract(j.value, '$.isManual'), ?3
          FROM json_each(?1) AS j
         WHERE NOT EXISTS (
           SELECT 1 FROM tags existing
@@ -1397,7 +1386,12 @@ async function restoreTagMetadata(
            SELECT json_extract(j.value, '$.color') FROM json_each(?1) AS j
             WHERE json_extract(j.value, '$.name') = tags.name COLLATE NOCASE LIMIT 1
          )),
-         is_manual = 1
+         -- Only ever raise it: an existing manual tag must not be downgraded by an
+         -- auto-derived flag coming from a backup.
+         is_manual = MAX(is_manual, (
+           SELECT json_extract(j.value, '$.isManual') FROM json_each(?1) AS j
+            WHERE json_extract(j.value, '$.name') = tags.name COLLATE NOCASE LIMIT 1
+         ))
        WHERE user_id = ?2 AND EXISTS (
          SELECT 1 FROM json_each(?1) AS j
           WHERE json_extract(j.value, '$.name') = tags.name COLLATE NOCASE

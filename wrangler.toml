@@ -53,11 +53,20 @@ class_name = "SyncHub"
 name = "CREDENTIAL_VAULT"
 class_name = "CredentialVault"
 
+# 大账号备份靠它分批续跑（一个 run 一个实例）。
+[[durable_objects.bindings]]
+name = "BACKUP_RUNNER"
+class_name = "BackupRunner"
+
 [exports.SyncHub]
 type = "durable-object"
 storage = "sqlite"
 
 [exports.CredentialVault]
+type = "durable-object"
+storage = "sqlite"
+
+[exports.BackupRunner]
 type = "durable-object"
 storage = "sqlite"
 
@@ -113,6 +122,10 @@ class_name = "SyncHub"
 [[previews.durable_objects.bindings]]
 name = "CREDENTIAL_VAULT"
 class_name = "CredentialVault"
+
+[[previews.durable_objects.bindings]]
+name = "BACKUP_RUNNER"
+class_name = "BackupRunner"
 
 # 代码读 env.AI
 [previews.ai]

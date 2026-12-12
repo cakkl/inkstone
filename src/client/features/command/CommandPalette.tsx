@@ -216,7 +216,7 @@ export function CommandPalette({ onClose, initialQuery = '' }: {
                 label: t("command.export_all_notes_zip"),
                 icon: <Download size={14}/>,
                 group: t("command.commands"),
-                run: () => void api.transfer.save('zip').catch((error) => {
+                run: () => void import('../../lib/export-archive').then(({ exportBackup }) => exportBackup()).catch((error) => {
                     useUi.getState().toast({
                         title: t("common.export_failed"),
                         description: error instanceof Error ? error.message : String(error),
