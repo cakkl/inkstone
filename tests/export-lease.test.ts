@@ -11,12 +11,16 @@ const mocks = vi.hoisted(() => ({
   buildJsonExport: vi.fn(async () => '{}'),
 }))
 vi.mock('../src/worker/lib/lease', () => ({ acquireLease: vi.fn(async () => mocks.release) }))
-vi.mock('../src/worker/backup/snapshot', () => ({
-  buildSnapshot: mocks.buildSnapshot,
-  buildJsonExport: mocks.buildJsonExport,
-  assertBundleCanBeRestored: vi.fn(),
-  formatStamp: vi.fn(() => 'stamp'),
-}))
+vi.mock('../src/worker/backup/snapshot', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/worker/backup/snapshot')>()
+  return {
+    ...actual,
+    buildSnapshot: mocks.buildSnapshot,
+    buildJsonExport: mocks.buildJsonExport,
+    assertBundleCanBeRestored: vi.fn(),
+    formatStamp: vi.fn(() => 'stamp'),
+  }
+})
 vi.mock('../src/worker/backup/archive', () => ({ createBackupArchive: mocks.createBackupArchive }))
 
 let source: ReadableStreamDefaultController<Uint8Array>
@@ -26,13 +30,13 @@ beforeEach(() => {
   vi.useFakeTimers()
   vi.clearAllMocks()
   mocks.release.renew.mockResolvedValue(true)
-  mocks.buildSnapshot.mockResolvedValue({})
+  mocks.buildSnapshot.mockResolvedValue({ bytes: 1 })
   completed = []
   vi.stubGlobal('FixedLengthStream', class extends TransformStream {
     constructor(_length: bigint) { super() }
   })
   const stream = new ReadableStream<Uint8Array>({ start(controller) { source = controller } })
-  mocks.createBackupArchive.mockReturnValue({ stream, byteLength: 1n, filename: 'export.zip' })
+  mocks.createBackupArchive.mockReturnValue({ stream, byteLength: 1n, byteLengthNumber: 1, filename: 'export.zip' })
   vi.spyOn(console, 'error').mockImplementation(() => {})
 })
 

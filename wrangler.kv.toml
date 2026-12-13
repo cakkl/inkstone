@@ -41,11 +41,19 @@ class_name = "SyncHub"
 name = "CREDENTIAL_VAULT"
 class_name = "CredentialVault"
 
+[[durable_objects.bindings]]
+name = "BACKUP_RUNNER"
+class_name = "BackupRunner"
+
 [exports.SyncHub]
 type = "durable-object"
 storage = "sqlite"
 
 [exports.CredentialVault]
+type = "durable-object"
+storage = "sqlite"
+
+[exports.BackupRunner]
 type = "durable-object"
 storage = "sqlite"
 

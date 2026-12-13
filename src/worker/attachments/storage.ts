@@ -12,6 +12,7 @@ import {
 import {
   deleteAttachmentObjects,
   putAttachmentObject,
+  putAttachmentObjectStream,
   selectAttachmentStorage,
 } from './backend'
 import { drainAttachmentCleanup } from './cleanup'
@@ -31,6 +32,24 @@ export interface PersistAttachmentInput {
   createdAt: number
 }
 
+/** 流式变体：字节不经过 Worker 堆。 */
+export interface PersistAttachmentStreamInput {
+  id: string
+  userId: string
+  noteId: string | null
+  filename: string
+  reportedMime: string
+  size: number
+  /** 调用方声明的摘要；R2 会用它校验并回填实际值。 */
+  declaredSha256: string | null
+  createdAt: number
+  /**
+   * 真正开始读请求体的入口。**只在配额校通过后才调**：
+   * 提前构造流会让写入方等一个永远不来的消费者（配额失败时）而永久挂住。
+   */
+  openStream: () => Promise<{ head: Uint8Array; stream: ReadableStream<Uint8Array> }>
+}
+
 export interface PersistedAttachment {
   id: string
   userId: string
@@ -44,29 +63,113 @@ export interface PersistedAttachment {
   createdAt: number
 }
 
-export async function persistAttachmentWithinQuota(
+/** 租约保证同账号上传串行，避免「先 SUM 再写」之间被并发插入撑爆配额。 */
+async function withAttachmentQuota<T>(
   env: Env,
-  input: PersistAttachmentInput,
-): Promise<PersistedAttachment> {
+  userId: string,
+  incomingBytes: number,
+  task: () => Promise<T>,
+): Promise<T> {
   const release = await acquireLease(
     env.DB,
-    `attachment-quota:${input.userId}`,
+    `attachment-quota:${userId}`,
     2 * 60 * 1000,
     'Another attachment upload is being finalized. Try again shortly',
   )
   try {
     const usage = await env.DB.prepare(
       `SELECT COALESCE(SUM(size), 0) AS bytes FROM attachments WHERE user_id = ?1`,
-    ).bind(input.userId).first<{ bytes: number }>()
-    if ((usage?.bytes ?? 0) + input.bytes.byteLength > LIMITS.attachmentQuotaBytes) {
+    ).bind(userId).first<{ bytes: number }>()
+    if ((usage?.bytes ?? 0) + incomingBytes > LIMITS.attachmentQuotaBytes) {
       throw ApiError.tooLarge('The account attachment quota has been reached')
     }
-    return await persistAttachment(env, input)
+    return await task()
   } finally {
     await release()
   }
 }
 
+export async function persistAttachmentWithinQuota(
+  env: Env,
+  input: PersistAttachmentInput,
+): Promise<PersistedAttachment> {
+  if (input.bytes.byteLength > LIMITS.attachmentMaxBytes) {
+    throw ApiError.tooLarge('The file exceeds the 25 MB limit')
+  }
+  return withAttachmentQuota(env, input.userId, input.bytes.byteLength, () => persistAttachment(env, input))
+}
+
+
+/**
+ * 只凭文件头判断真实类型与图片尺寸。调用方只保证传入前缀，不必给全量字节。
+ */
+function resolveAttachmentType(
+  prefix: Uint8Array,
+  reportedMime: string,
+): { mime: string; dimensions: { width: number; height: number } | null } {
+  const mime = safeAttachmentMime(prefix, reportedMime)
+  const dimensions = readImageSize(prefix, mime)
+  if (!hasReasonableImageDimensions(dimensions)) {
+    return { mime: 'application/octet-stream', dimensions: null }
+  }
+  return { mime, dimensions }
+}
+
+interface AttachmentRowInput {
+  id: string
+  userId: string
+  noteId: string | null
+  filename: string
+  mime: string
+  size: number
+  sha256: string
+  dimensions: { width: number; height: number } | null
+  createdAt: number
+}
+
+/** 写入元数据行；失败时把已经写下的对象排进清理队列，避免留下孤儿对象。 */
+async function insertAttachmentRow(
+  env: Env,
+  storage: AttachmentObjectStorage,
+  objectKey: string,
+  row: AttachmentRowInput,
+): Promise<void> {
+  try {
+    await env.DB.prepare(
+      `INSERT INTO attachments (id, user_id, note_id, filename, mime, size, sha256, width, height, storage, created_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)`,
+    )
+      .bind(
+        row.id,
+        row.userId,
+        row.noteId,
+        row.filename,
+        row.mime,
+        row.size,
+        row.sha256,
+        row.dimensions?.width ?? null,
+        row.dimensions?.height ?? null,
+        storage,
+        row.createdAt,
+      )
+      .run()
+  } catch (error) {
+    // 对象已写入成功，只需清掉 DB 失败后残留的对象。
+    try {
+      await deleteAttachmentObjects(env, storage, [objectKey])
+    } catch (cleanupError) {
+      await env.DB.prepare(
+        `INSERT OR IGNORE INTO attachment_cleanup (object_key, user_id, created_at)
+         VALUES (?1, ?2, ?3)`,
+      )
+        .bind(attachmentCleanupTarget(storage, objectKey), row.userId, Date.now())
+        .run()
+        .catch(() => {})
+      console.warn('[inkstone] Attachment cleanup after a write rollback will retry later:', cleanupError)
+    }
+    throw error
+  }
+}
 
 export async function persistAttachment(
   env: Env,
@@ -84,23 +187,11 @@ export async function persistAttachment(
     )
   }
 
-  let mime = safeAttachmentMime(input.bytes, input.reportedMime)
-  let dimensions = readImageSize(input.bytes, mime)
-  if (!hasReasonableImageDimensions(dimensions)) {
-    mime = 'application/octet-stream'
-    dimensions = null
-  }
-
+  const { mime, dimensions } = resolveAttachmentType(input.bytes, input.reportedMime)
   const filename = sanitizeAttachmentFilename(input.filename)
   const sha256 = await sha256Hex(input.bytes)
-  const objectRow = {
-    user_id: input.userId,
-    id: input.id,
-    mime,
-    filename,
-  }
+  const objectKey = attachmentObjectKey({ user_id: input.userId, id: input.id, mime, filename })
 
-  const objectKey = attachmentObjectKey(objectRow)
   await putAttachmentObject(env, storage, objectKey, input.bytes, {
     userId: input.userId,
     objectId: input.id,
@@ -110,41 +201,17 @@ export async function persistAttachment(
     sha256,
   })
 
-  try {
-    await env.DB.prepare(
-      `INSERT INTO attachments (id, user_id, note_id, filename, mime, size, sha256, width, height, storage, created_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)`,
-    )
-      .bind(
-        input.id,
-        input.userId,
-        input.noteId,
-        filename,
-        mime,
-        input.bytes.byteLength,
-        sha256,
-        dimensions?.width ?? null,
-        dimensions?.height ?? null,
-        storage,
-        input.createdAt,
-      )
-      .run()
-  } catch (error) {
-    // 对象已写入成功，只需清掉 DB 失败后残留的对象。
-    try {
-      await deleteAttachmentObjects(env, storage, [objectKey])
-    } catch (cleanupError) {
-      await env.DB.prepare(
-        `INSERT OR IGNORE INTO attachment_cleanup (object_key, user_id, created_at)
-         VALUES (?1, ?2, ?3)`,
-      )
-        .bind(attachmentCleanupTarget(storage, objectKey), input.userId, Date.now())
-        .run()
-        .catch(() => {})
-      console.warn('[inkstone] Attachment cleanup after a write rollback will retry later:', cleanupError)
-    }
-    throw error
-  }
+  await insertAttachmentRow(env, storage, objectKey, {
+    id: input.id,
+    userId: input.userId,
+    noteId: input.noteId,
+    filename,
+    mime,
+    size: input.bytes.byteLength,
+    sha256,
+    dimensions,
+    createdAt: input.createdAt,
+  })
 
   return {
     id: input.id,
@@ -153,6 +220,95 @@ export async function persistAttachment(
     filename,
     mime,
     size: input.bytes.byteLength,
+    width: dimensions?.width ?? null,
+    height: dimensions?.height ?? null,
+    storage,
+    createdAt: input.createdAt,
+  }
+}
+
+/**
+ * 流式写入附件：Worker 只碰前 `head` 字节，其余透传给存储。
+ *
+ * 25 MB 全量 SHA-256 线上约 30 ms，是 10 ms 预算的 3 倍；摘要交给调用方算、
+ * 由 R2 校验，Worker 就只剩一次流透传。
+ * KV 无法校验，缺失摘要时宁可拒绝，也不退回 Worker 计算。
+ */
+export async function persistAttachmentStream(
+  env: Env,
+  input: PersistAttachmentStreamInput,
+): Promise<PersistedAttachment> {
+  if (input.size > LIMITS.attachmentMaxBytes) {
+    throw ApiError.tooLarge('The file exceeds the 25 MB limit')
+  }
+  const storage = selectAttachmentStorage(env)
+  if (!storage) {
+    throw new ApiError(
+      503,
+      'storage_unavailable',
+      'Attachment storage is not configured. Bind R2 or Workers KV before uploading files.',
+    )
+  }
+  if (!input.declaredSha256) {
+    throw ApiError.badRequest(
+      'Streamed uploads must declare their SHA-256 so the storage can verify them '
+      + 'without recomputing the whole file on the worker',
+    )
+  }
+  const declaredSha256: string = input.declaredSha256
+  const filename = sanitizeAttachmentFilename(input.filename)
+
+  // 租约内先把配额算完，再读 body：否则被拒的上传还得把整个文件读一遍。
+  const { mime, dimensions, objectKey, actual } = await withAttachmentQuota(
+    env,
+    input.userId,
+    input.size,
+    async () => {
+      const { head, stream } = await input.openStream()
+      const resolved = resolveAttachmentType(head, input.reportedMime)
+      const key = attachmentObjectKey({ user_id: input.userId, id: input.id, mime: resolved.mime, filename })
+      let digest: string
+      try {
+        digest = await putAttachmentObjectStream(env, storage, key, stream, {
+          userId: input.userId,
+          objectId: input.id,
+          kind: 'attachment',
+          filename,
+          mime: resolved.mime,
+          sha256: declaredSha256,
+        })
+      } catch (error) {
+        // 摘要对不上是调用方的问题，不是服务端故障。
+        if (String(error).includes('checksum you specified did not match')) {
+          throw ApiError.badRequest(
+            'The declared SHA-256 does not match the uploaded bytes. Send the digest of the exact body',
+          )
+        }
+        throw error
+      }
+      return { mime: resolved.mime, dimensions: resolved.dimensions, objectKey: key, actual: digest }
+    },
+  )
+
+  await insertAttachmentRow(env, storage, objectKey, {
+    id: input.id,
+    userId: input.userId,
+    noteId: input.noteId,
+    filename,
+    mime,
+    size: input.size,
+    sha256: actual,
+    dimensions,
+    createdAt: input.createdAt,
+  })
+
+  return {
+    id: input.id,
+    userId: input.userId,
+    noteId: input.noteId,
+    filename,
+    mime,
+    size: input.size,
     width: dimensions?.width ?? null,
     height: dimensions?.height ?? null,
     storage,

@@ -7,10 +7,18 @@ import { ApiError } from '../lib/errors'
 import { acquireLease } from '../lib/lease'
 import { forEachConcurrent } from './concurrency'
 import { runBackup } from './engine'
+import { listStaleBackupTasks } from './progress'
+import { abandonStaleRun } from './runner'
 
 const USER_PAGE_SIZE = 100
 const BACKUP_SCHEDULE_EARLY_TOLERANCE_MS = 5 * 60 * 1000
 const BACKUP_RETRY_INTERVAL_MS = 60 * 60 * 1000
+/**
+ * 续跑任务超过这个时长没动静就认为已中断。
+ *
+ * 正常一轮（含大账号分片）几分钟内就结束；不清理会让用户永远看到「进行中」。
+ */
+const STALE_BACKUP_TASK_MS = 15 * 60 * 1000
 const CHANGE_LOG_TRIM_INTERVAL_MS = 24 * 60 * 60 * 1000
 const CHANGE_LOG_TRIM_META_KEY = 'change-log-trim-last-success-v1'
 const CHANGE_LOG_TRIM_LEASE_KEY = 'change-log-trim-lease-v1'
@@ -25,6 +33,15 @@ export async function runScheduledBackups(env: Env): Promise<void> {
   }
 
   const now = Date.now()
+
+  // 先把卡住的续跑任务收尾，否则它们会一直占着「本轮备份进行中」的坑。
+  try {
+    for (const task of await listStaleBackupTasks(env, now - STALE_BACKUP_TASK_MS)) {
+      await abandonStaleRun(env, task)
+    }
+  } catch (error) {
+    console.warn('[inkstone] Failed to clean up stale backup tasks:', error)
+  }
 
 
   let afterUserId = ''

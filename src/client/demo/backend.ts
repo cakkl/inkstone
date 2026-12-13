@@ -11,7 +11,6 @@ import {
   replaceTagInContent,
 } from '@shared/markdown-utils'
 import type {
-  BackupMode,
   BackupRun,
   BackupTarget,
   BackupTargetConfig,
@@ -778,37 +777,39 @@ export function createDemoBackend(): DemoBackend {
       nextCursor: null,
     })
   })
-  app.post('/api/files', async (c) => {
-    const form = await c.req.raw.formData()
-    const file = form.get('file')
-    if (!(file instanceof File)) return apiError(400, 'bad_request', 'Missing file')
-    if (file.size > LIMITS.attachmentMaxBytes) {
+  app.put('/api/files/stream', async (c) => {
+    // 与真实 worker 保持一致：请求体就是文件字节，元数据在 query 里。
+    const body = await c.req.raw.arrayBuffer()
+    const size = body.byteLength
+    if (size > LIMITS.attachmentMaxBytes) {
       return apiError(413, 'payload_too_large', 'The file exceeds the 25 MB limit')
     }
     const usedBytes = [...state.attachments.values()]
       .reduce((total, attachment) => total + attachment.meta.size, 0)
-    if (usedBytes + file.size > LIMITS.attachmentQuotaBytes) {
+    if (usedBytes + size > LIMITS.attachmentQuotaBytes) {
       return apiError(413, 'payload_too_large', 'The account attachment quota has been reached')
     }
-    const rawNoteId = form.get('noteId')
-    const noteId = typeof rawNoteId === 'string' && rawNoteId ? rawNoteId.slice(0, 128) : null
+    const filename = c.req.query('filename') || 'file'
+    const mime = c.req.query('mime') || 'application/octet-stream'
+    const rawNoteId = c.req.query('noteId')
+    const noteId = rawNoteId ? rawNoteId.slice(0, 128) : null
     if (noteId) {
       const note = state.notes.get(noteId)
       if (!note || note.deletedAt !== null) {
         return apiError(400, 'bad_request', 'The associated note does not exist')
       }
     }
+    const file = new File([body], filename, { type: mime })
     const id = newDemoId()
-    const url = await browserFileUrl(file)
     const meta = {
       id,
       noteId,
-      filename: file.name || 'file',
-      mime: file.type || 'application/octet-stream',
-      size: file.size,
+      filename,
+      mime,
+      size,
       width: null,
       height: null,
-      url,
+      url: await browserFileUrl(file),
       createdAt: Date.now(),
     }
     state.attachments.set(id, { meta, file })
@@ -1064,6 +1065,25 @@ export function createDemoBackend(): DemoBackend {
   app.get('/api/backup/runs', (c) => c.json({ runs: state.backupRuns }))
 
   app.get('/api/export', (c) => exportResponse(state, c.req.query('format') === 'json' ? 'json' : 'zip'))
+  app.get('/api/export/plan', async (c) => {
+    // demo 的数据都在浏览器内存里，清单可以全部内联，省去逐条下载。
+    const prepared = await demoExportEntries(state, exportBundle(state), new TextEncoder())
+    if (typeof prepared === 'string') return apiError(413, 'payload_too_large', prepared)
+    const entries = await Promise.all(prepared.entries.map(async (entry) => ({
+      path: entry.path,
+      kind: 'note' as const,
+      bytes: entry.data.byteLength,
+      sha256: await sha256Hex(entry.data),
+      inline: bytesToBase64(entry.data),
+    })))
+    return c.json({
+      stamp: String(Date.now()),
+      noteCount: prepared.notes,
+      attachmentCount: prepared.attachments,
+      bytes: entries.reduce((sum, entry) => sum + entry.bytes, 0),
+      entries,
+    })
+  })
   app.post('/api/import', async (c) => {
     const form = await c.req.raw.formData()
     const files = form.getAll('file').filter((value): value is File => value instanceof File)
@@ -1379,6 +1399,15 @@ function revokeAttachment(url: string): void {
   if (url.startsWith('blob:') && typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(url)
 }
 
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = ''
+  const step = 0x8000
+  for (let i = 0; i < bytes.length; i += step) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + step))
+  }
+  return btoa(binary)
+}
+
 function absoluteShare(info: ShareInfo, requestUrl: string): ShareInfo {
   return { ...info, url: `${new URL(requestUrl).origin}/s/${info.slug}` }
 }
@@ -1403,7 +1432,6 @@ function createBackupTarget(input: BackupTargetInput): BackupTarget {
 }
 
 function demoBackupConfig(input: BackupTargetInput): BackupTargetConfig {
-  const mode: BackupMode = input.config.mode === 'mirror' ? 'mirror' : 'archive'
   return input.type === 's3'
     ? {
         endpoint: input.config.endpoint ?? '',
@@ -1411,13 +1439,11 @@ function demoBackupConfig(input: BackupTargetInput): BackupTargetConfig {
         bucket: input.config.bucket ?? '',
         prefix: input.config.prefix ?? '',
         pathStyle: input.config.pathStyle ?? true,
-        mode,
       }
     : {
         url: input.config.url ?? '',
         username: input.config.username ?? '',
         prefix: input.config.prefix ?? '',
-        mode,
       }
 }
 
@@ -1466,6 +1492,7 @@ function exportBundle(state: DemoState): ExportBundle {
   }
 }
 
+/** 与真实 Worker 一致：JSON 直出，ZIP 由 demo 自己打包（数据都在内存里）。 */
 async function exportResponse(state: DemoState, format: 'json' | 'zip'): Promise<Response> {
   const baseBundle = exportBundle(state)
   const encoder = new TextEncoder()
@@ -1477,6 +1504,26 @@ async function exportResponse(state: DemoState, format: 'json' | 'zip'): Promise
       },
     })
   }
+  const prepared = await demoExportEntries(state, baseBundle, encoder)
+  if (typeof prepared === 'string') return apiError(413, 'payload_too_large', prepared)
+  const data = createZip(prepared.entries)
+  return new Response(data as BodyInit, {
+    headers: {
+      'Content-Type': 'application/zip',
+      'Content-Disposition': 'attachment; filename="inkstone-demo.zip"',
+    },
+  })
+}
+
+/**
+ * 演示环境的导出条目。demo 的数据全在浏览器内存里，不存在 Worker CPU 限制，
+ * 因此清单可以全部内联——与真实环境的差别只在这里。
+ */
+async function demoExportEntries(
+  state: DemoState,
+  baseBundle: ExportBundle,
+  encoder: TextEncoder,
+): Promise<{ entries: Array<{ path: string, data: Uint8Array }>, notes: number, attachments: number } | string> {
   const storedAttachments = [...state.attachments.values()]
   const notes = [...state.notes.values()].map((note) => ({
     ...note,
@@ -1489,10 +1536,10 @@ async function exportResponse(state: DemoState, format: 'json' | 'zip'): Promise
   const expandedBytes = noteEntries.reduce((total, entry) => total + entry.data.byteLength, 0)
     + storedAttachments.reduce((total, attachment) => total + attachment.meta.size, 0)
   if (expandedBytes > LIMITS.importArchiveExpandedMaxBytes) {
-    return apiError(413, 'payload_too_large', 'The demo ZIP would exceed the 80 MB expanded archive limit')
+    return 'The demo ZIP would exceed the 80 MB expanded archive limit'
   }
   if (noteEntries.length + storedAttachments.length + 1 > LIMITS.importArchiveEntriesMax) {
-    return apiError(413, 'payload_too_large', 'The demo ZIP would contain too many files')
+    return 'The demo ZIP would contain too many files'
   }
 
   const attachments: ExportAttachment[] = []
@@ -1522,15 +1569,9 @@ async function exportResponse(state: DemoState, format: 'json' | 'zip'): Promise
     ...attachmentEntries,
   ]
   if (entries.reduce((total, entry) => total + entry.data.byteLength, 0) > LIMITS.importArchiveExpandedMaxBytes) {
-    return apiError(413, 'payload_too_large', 'The demo ZIP would exceed the 80 MB expanded archive limit')
+    return 'The demo ZIP would exceed the 80 MB expanded archive limit'
   }
-  const data = createZip(entries)
-  return new Response(data as BodyInit, {
-    headers: {
-      'Content-Type': 'application/zip',
-      'Content-Disposition': 'attachment; filename="inkstone-demo.zip"',
-    },
-  })
+  return { entries, notes: noteEntries.length, attachments: attachmentEntries.length }
 }
 
 function demoNoteEntries(notes: Iterable<Note>, encoder: TextEncoder): Array<{ path: string, data: Uint8Array }> {

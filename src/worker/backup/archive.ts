@@ -12,12 +12,33 @@ export function backupArchiveFilename(snapshot: Pick<Snapshot, 'stamp'>): string
   return `inkstone-backup-${snapshot.stamp}.zip`
 }
 
-export function backupArchivePath(snapshot: Pick<Snapshot, 'stamp'>): string {
-  return `backups/${backupArchiveFilename(snapshot)}`
+/**
+ * 散文件备份的目录：每次运行一个自包含目录，可独立还原。
+ *
+ * 目录内是 `manifest.json` + `COMPLETE` + 相对路径的笔记与附件，
+ * 与 ZIP 里的结构逐项一致——因此现有「选择备份文件夹」还原流程无需改动。
+ */
+export function backupRunDir(snapshot: Pick<Snapshot, 'stamp'>): string {
+  return `backups/${snapshot.stamp}`
 }
 
+/**
+ * 一次备份要上传的全部文件（路径相对 run 目录）。
+ *
+ * 不含 ZIP：Worker 打包要为每个条目算 CRC32，Free 的 10 ms 预算连 1 MiB 都撑不住。
+ */
+export function backupSnapshotFiles(snapshot: Snapshot): BackupFile[] {
+  return [...snapshot.payloadFiles, snapshot.manifestFile, snapshot.completeFile]
+}
+
+/**
+ * 服务端 ZIP 导出，只服务 `GET /api/export?format=zip`（e2e 的还原往返要用）。
+ *
+ * 界面已经改由浏览器组包（`client/lib/export-archive.ts`），
+ * 所以这条路径受 `exportArchiveMaxBytes` 限制，只能导出小账号。
+ */
 export function createBackupArchive(snapshot: Snapshot): BackupArchive {
-  const files = snapshotFiles(snapshot)
+  const files = backupSnapshotFiles(snapshot)
   const byteLength = predictLength(metadataFromFiles(files, snapshot.createdAt))
   const byteLengthNumber = Number(byteLength)
   if (!Number.isSafeInteger(byteLengthNumber) || byteLengthNumber < 0) {
@@ -33,10 +54,6 @@ export function createBackupArchive(snapshot: Snapshot): BackupArchive {
       buffersAreUTF8: true,
     })),
   }
-}
-
-function snapshotFiles(snapshot: Snapshot): BackupFile[] {
-  return [...snapshot.payloadFiles, snapshot.manifestFile, snapshot.completeFile]
 }
 
 function metadataFromFiles(files: readonly BackupFile[], lastModified: Date) {

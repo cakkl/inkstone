@@ -4,19 +4,21 @@ import {
   backupCompleteBody,
   backupCompletePath,
   backupManifestPath,
+  isBackupTagName,
   parseMarkdownBackupManifest,
   type MarkdownBackupAttachmentEntry,
   type MarkdownBackupManifest,
   type MarkdownBackupNoteEntry,
   type MarkdownBackupNoteState,
   type MarkdownBackupSummaryEntry,
+  type MarkdownBackupTagEntry,
   MARKDOWN_BACKUP_FORMAT,
   MARKDOWN_BACKUP_VERSION,
 } from '@shared/backup-format'
 import { APP_VERSION, LIMITS } from '@shared/constants'
 import { extractAttachmentIds } from '@shared/markdown-utils'
 import { truncateText } from '@shared/text-utils'
-import type { ExportBundle } from '@shared/types'
+import type { ExportBundle, ExportPlan, ExportPlanEntry } from '@shared/types'
 import { estimateZipSizeFromSizes } from '@shared/zip'
 import {
   hasAttachmentStorage,
@@ -32,6 +34,14 @@ import { safeAttachmentMime } from '../lib/image'
 
 export type BackupFileKind = 'note' | 'attachment' | 'readme' | 'manifest' | 'complete'
 
+/**
+ * 浏览器组包时，大文件需要能单独下载。小文件（readme/manifest/complete）
+ * 直接内联进清单，省掉往返。
+ */
+export type BackupFileSource =
+  | { type: 'note'; id: string; rev: number; attachmentIds: string[] }
+  | { type: 'attachment'; id: string }
+
 export interface BackupFile {
   path: string
   byteLength: number
@@ -39,6 +49,7 @@ export interface BackupFile {
   contentType: string
   kind: BackupFileKind
   open: () => Promise<ReadableStream<Uint8Array>>
+  source?: BackupFileSource
 }
 
 export interface MaterializedBackupFile {
@@ -93,6 +104,8 @@ export async function buildSnapshot(env: Env, userId: string): Promise<Snapshot>
   const noteFiles: BackupFile[] = []
   const noteEntries: MarkdownBackupNoteEntry[] = []
   const usedPaths = new Set<string>()
+  const notePages: PlannedNoteRef[][] = []
+  const openNote = createVerifiedNoteReader(env, userId, attachmentPathById, notePages)
   let afterId = ''
 
   while (true) {
@@ -109,6 +122,9 @@ export async function buildSnapshot(env: Env, userId: string): Promise<Snapshot>
       }
     }
     await loadReferencedAttachments(env.DB, userId, missingAttachmentIds, attachmentsById)
+
+    const pageIndex = notePages.length
+    const pageRefs: PlannedNoteRef[] = []
 
     for (const row of page.results) {
       const note = toNote(row)
@@ -169,19 +185,19 @@ export async function buildSnapshot(env: Env, userId: string): Promise<Snapshot>
         sha256,
         contentType: 'text/markdown; charset=utf-8',
         kind: 'note',
-        open: () => openPlannedNote(
-          env,
-          userId,
-          row.id,
-          row.rev,
-          path,
-          sha256,
-          attachmentPathById,
-          noteAttachmentIds,
-        ),
+        source: { type: 'note', id: row.id, rev: row.rev, attachmentIds: [...noteAttachmentIds] },
+        open: () => openNote(pageIndex, row.id),
+      })
+      pageRefs.push({
+        id: row.id,
+        rev: row.rev,
+        path,
+        sha256,
+        attachmentIds: [...noteAttachmentIds],
       })
     }
 
+    notePages.push(pageRefs)
     afterId = page.results.at(-1)!.id
     if (page.results.length < NOTE_PAGE_SIZE) break
   }
@@ -203,6 +219,7 @@ export async function buildSnapshot(env: Env, userId: string): Promise<Snapshot>
     sha256: row.sha256,
     contentType: row.mime,
     kind: 'attachment',
+    source: { type: 'attachment', id: row.id },
     open: () => openVerifiedAttachment(env, row),
   }))
 
@@ -213,6 +230,7 @@ export async function buildSnapshot(env: Env, userId: string): Promise<Snapshot>
     'readme',
   )
   const summaryEntries = await loadBackupSummaries(env.DB, userId, new Set(noteEntries.map((entry) => entry.id)))
+  const tagEntries = await loadBackupTags(env.DB, userId)
   const manifest: MarkdownBackupManifest = {
     format: MARKDOWN_BACKUP_FORMAT,
     version: MARKDOWN_BACKUP_VERSION,
@@ -222,6 +240,8 @@ export async function buildSnapshot(env: Env, userId: string): Promise<Snapshot>
     notes: noteEntries,
     attachments: attachmentEntries,
     ...(summaryEntries.length ? { summaries: summaryEntries } : {}),
+    // 只记颜色与手动标记：标签与笔记的关联由正文 `#tag` 派生，恢复时会自动重建。
+    ...(tagEntries.length ? { tags: tagEntries } : {}),
   }
   if (!parseMarkdownBackupManifest(manifest)) {
     throw new Error('The backup contains metadata that cannot be restored safely')
@@ -426,12 +446,238 @@ export function assertBundleCanBeRestored(bundle: Uint8Array): void {
   assertBundleByteLengthCanBeRestored(bundle.byteLength)
 }
 
+/** Worker 侧序列化 JSON 的上限。超限继续构造会被 `exceededCpu` 杀掉，用户拿不到响应。 */
 function assertBundleByteLengthCanBeRestored(byteLength: number): void {
-  if (byteLength > LIMITS.importBundleMaxBytes) {
-    throw ApiError.tooLarge(
-      `The JSON export exceeds ${formatBytes(LIMITS.importBundleMaxBytes)} restore limit`,
+  if (byteLength > LIMITS.exportJsonMaxBytes) {
+    throw new ApiError(
+      413,
+      'payload_too_large',
+      `The JSON export is ${formatBytes(byteLength)}, over the ${formatBytes(LIMITS.exportJsonMaxBytes)} `
+      + 'the Workers Free plan can build in one request (10 ms CPU). '
+      + 'Use the folder backup after the browser-side archive is available.',
+      { limitBytes: LIMITS.exportJsonMaxBytes, actualBytes: byteLength, hint: 'split' },
     )
   }
+}
+
+/**
+ * ZIP 导出的打包前预检。必须在打包之前调：被打包限制杀掉时 isolate 直接终止，
+ * `waitUntil` 里的失败记录不保证执行。比较解压后总量，本项目 ZIP 不压缩。
+ */
+export function snapshotExportOverflow(snapshot: Pick<Snapshot, 'bytes'>): number | null {
+  return snapshot.bytes > LIMITS.exportArchiveMaxBytes ? snapshot.bytes : null
+}
+
+export function exportOverflowMessage(totalBytes: number): string {
+  return `The backup is ${formatBytes(totalBytes)}, over the ${formatBytes(LIMITS.exportArchiveMaxBytes)} `
+    + 'the Workers Free plan can pack in one request (10 ms CPU). '
+    + 'Use the browser-side ZIP export for larger accounts.'
+}
+
+/** 清单条目类型由 `@shared/types` 定义，服务端与浏览器共用。 */
+export type { ExportPlan, ExportPlanEntry } from '@shared/types'
+
+/**
+ * 只有这三类元数据内联进清单，笔记与附件一律走逐条下载。
+ * 不用尺寸阈值：笔记动辄上百 KB，阈值高则清单膨胀、base64 又把 CPU 拉回 Worker。
+ */
+const INLINE_KINDS: ReadonlySet<BackupFileKind> = new Set(['readme', 'manifest', 'complete'])
+
+/** 把快照转成浏览器组包用的清单：不含大文件字节，CRC32 因此完全由浏览器算。 */
+export async function buildExportPlan(snapshot: Snapshot): Promise<ExportPlan> {
+  const files = [...snapshot.payloadFiles, snapshot.manifestFile, snapshot.completeFile]
+  const entries: ExportPlanEntry[] = []
+  for (const file of files) {
+    if (INLINE_KINDS.has(file.kind)) {
+      entries.push({
+        path: file.path,
+        kind: file.kind,
+        bytes: file.byteLength,
+        sha256: file.sha256,
+        inline: bytesToBase64(await readBackupFile(file)),
+      })
+      continue
+    }
+    if (file.source?.type === 'note') {
+      entries.push({
+        path: file.path,
+        kind: file.kind,
+        bytes: file.byteLength,
+        sha256: file.sha256,
+        url: `/api/export/note/${file.source.id}`,
+        rev: file.source.rev,
+      })
+      continue
+    }
+    if (file.source?.type === 'attachment') {
+      entries.push({
+        path: file.path,
+        kind: file.kind,
+        bytes: file.byteLength,
+        sha256: file.sha256,
+        url: `/api/export/attachment/${file.source.id}`,
+      })
+      continue
+    }
+    throw new Error(`The backup entry cannot be streamed: ${file.path}`)
+  }
+  return {
+    stamp: snapshot.stamp,
+    noteCount: snapshot.noteCount,
+    attachmentCount: snapshot.attachmentCount,
+    bytes: snapshot.bytes,
+    entries,
+  }
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = ''
+  const step = 0x8000
+  for (let i = 0; i < bytes.length; i += step) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + step))
+  }
+  return btoa(binary)
+}
+
+/**
+ * 按计划批量重放笔记，返回 `路径 → 字节`。
+ *
+ * 一次 `json_each` 查询取回整批笔记，而不是每篇查一次——
+ * 续跑的每一批都要塞进 50 个子请求里，逐篇查会直接超额度。
+ * `rev` 对不上说明内容在这期间变了，必须失败：写上云的是过期内容比不传更糟。
+ */
+export async function renderPlannedNotes(
+  env: Env,
+  userId: string,
+  planned: readonly { path: string; noteId?: string; noteRev?: number; attachmentIds?: string[] }[],
+  attachmentPaths: ReadonlyMap<string, string>,
+): Promise<Map<string, Uint8Array>> {
+  const out = new Map<string, Uint8Array>()
+  const entries = planned.filter((file) => file.noteId)
+  if (!entries.length) return out
+
+  const { results } = await env.DB.prepare(
+    `SELECT ${NOTE_COLUMNS_FULL} FROM notes n
+      WHERE n.user_id = ?1 AND n.id IN (SELECT value FROM json_each(?2))`,
+  ).bind(userId, JSON.stringify(entries.map((entry) => entry.noteId))).all<NoteRow>()
+  const byId = new Map(results.map((row) => [row.id, row]))
+
+  for (const entry of entries) {
+    const row = byId.get(entry.noteId as string)
+    if (!row) throw new Error(`A note disappeared during the backup: ${entry.path}`)
+    if (entry.noteRev !== undefined && row.rev !== entry.noteRev) {
+      throw new Error(`A note changed during the backup: ${entry.path}`)
+    }
+    out.set(entry.path, encoder.encode(
+      renderNoteBody(row.content, entry.path, attachmentPaths, new Set(entry.attachmentIds ?? [])),
+    ))
+  }
+  return out
+}
+
+/** 把计划里的附件条目转成「附件 id → 备份内路径」，供笔记渲染改写引用。 */
+export function plannedAttachmentPaths(
+  files: readonly { kind: BackupFileKind; path: string; attachmentId?: string }[],
+): Map<string, string> {
+  const out = new Map<string, string>()
+  for (const file of files) {
+    if (file.kind === 'attachment' && file.attachmentId) out.set(file.attachmentId, file.path)
+  }
+  return out
+}
+
+/**
+ * 附件原始字节，供导出与云端备份使用。
+ *
+ * 只做 O(1) 元数据校验（size / storage 里的 sha256 / mime），**不做逐字节哈希**：
+ * 线上 SHA-256 约 1.2 ms/MiB，25 MB 附件就是 30 ms，远超 Free 的 10 ms 预算。
+ * 字节级校验留给还原方——清单里本来就带 sha256。
+ */
+export async function openAttachmentForBackup(
+  env: Env,
+  userId: string,
+  attachmentId: string,
+): Promise<{ body: ReadableStream<Uint8Array>; size: number; mime: string; sha256: string }> {
+  const row = await env.DB.prepare(
+    `SELECT id, user_id, filename, mime, size, sha256, storage FROM attachments
+      WHERE id = ?1 AND user_id = ?2`,
+  ).bind(attachmentId, userId).first<{
+    id: string
+    user_id: string
+    filename: string
+    mime: string
+    size: number
+    sha256: string
+    storage: string
+  }>()
+  if (!row || !isAttachmentObjectStorage(row.storage)) {
+    throw ApiError.notFound('Attachment not found')
+  }
+  const object = await readAttachmentObjectStream(
+    env,
+    row.storage,
+    attachmentObjectKey({ user_id: row.user_id, id: row.id, mime: row.mime, filename: row.filename }),
+  )
+  if (!object) throw ApiError.notFound('Attachment data is missing')
+
+  const mismatch = object.size !== null && object.size !== row.size
+    || (object.metadata?.sha256 ? object.metadata.sha256 !== row.sha256 : false)
+  if (mismatch) {
+    await object.body.cancel().catch(() => {})
+    throw new Error(`Attachment metadata does not match: ${row.filename}`)
+  }
+  return { body: object.body, size: row.size, mime: row.mime, sha256: row.sha256 }
+}
+
+/**
+ * 单篇笔记的备份内容。`notePath` 只影响调用方自己这份导出的目录结构，
+ * 但仍要拦住目录穿越与绝对路径。
+ */
+export async function openNoteForExport(
+  env: Env,
+  userId: string,
+  noteId: string,
+  notePath: string,
+): Promise<{ bytes: Uint8Array; contentType: string }> {
+  if (!isSafeBackupPath(notePath)) throw ApiError.badRequest('The export path is invalid')
+
+  const row = await env.DB.prepare(
+    `SELECT ${NOTE_COLUMNS_FULL} FROM notes n WHERE n.user_id = ?1 AND n.id = ?2`,
+  ).bind(userId, noteId).first<NoteRow>()
+  if (!row) throw ApiError.notFound('Note not found')
+
+  const referenced = [...new Set(extractAttachmentIds(row.content))]
+  const attachmentPaths = await loadAttachmentExportPaths(env, userId, referenced)
+  const note = toNote(row)
+  const bytes = encoder.encode(
+    renderNoteBody(note.content, notePath, attachmentPaths, new Set(referenced)),
+  )
+  return { bytes, contentType: 'text/markdown; charset=utf-8' }
+}
+
+/** 用 `json_each` 避开 D1 单语句 99 个绑定参数。 */
+async function loadAttachmentExportPaths(
+  env: Env,
+  userId: string,
+  ids: readonly string[],
+): Promise<Map<string, string>> {
+  const out = new Map<string, string>()
+  if (!ids.length) return out
+  const { results } = await env.DB.prepare(
+    `SELECT id, filename, sha256 FROM attachments
+      WHERE user_id = ?1 AND id IN (SELECT value FROM json_each(?2))`,
+  ).bind(userId, JSON.stringify(ids)).all<{ id: string; filename: string; sha256: string }>()
+  for (const row of results) {
+    out.set(row.id, backupAttachmentPath(row.sha256, safeSegment(row.filename)))
+  }
+  return out
+}
+
+/** 拒绝绝对路径、盘符与 `..`，避免清单被用来写到意外位置。 */
+function isSafeBackupPath(path: string): boolean {
+  if (!path || path.length > 1024) return false
+  if (path.startsWith('/') || /^[a-zA-Z]:/.test(path)) return false
+  return !path.split('/').some((segment) => segment === '..' || segment === '')
 }
 
 function renderNoteBody(
@@ -447,26 +693,67 @@ function renderNoteBody(
   })
 }
 
-async function openPlannedNote(
+/** 流式阶段需要复核的笔记：构建期的路径、哈希与引用附件，用于发现并发修改。 */
+interface PlannedNoteRef {
+  id: string
+  rev: number
+  path: string
+  sha256: string
+  attachmentIds: string[]
+}
+
+/**
+ * 按页批量取回并校验笔记内容。逐篇查询会让每篇笔记都消耗一次 D1 子请求，
+ * Workers Free 单次调用只有 50 个，几十篇就会失败。
+ * 只缓存当前页，流式读取按页顺序推进，内存峰值与构建阶段取一页时相当。
+ */
+function createVerifiedNoteReader(
   env: Env,
   userId: string,
-  noteId: string,
-  expectedRev: number,
-  notePath: string,
-  expectedSha256: string,
   attachmentPaths: ReadonlyMap<string, string>,
-  referencedIds: ReadonlySet<string>,
-): Promise<ReadableStream<Uint8Array>> {
-  const row = await env.DB.prepare(
-    `SELECT ${NOTE_COLUMNS_FULL} FROM notes n
-      WHERE n.user_id = ?1 AND n.id = ?2 AND n.rev = ?3`,
-  ).bind(userId, noteId, expectedRev).first<NoteRow>()
-  if (!row) throw new Error(`A note changed while the backup was running: ${noteId}`)
-  const bytes = encoder.encode(renderNoteBody(row.content, notePath, attachmentPaths, referencedIds))
-  if ((await sha256Hex(bytes)) !== expectedSha256) {
-    throw new Error(`A note changed while the backup was running: ${row.title}`)
+  pages: PlannedNoteRef[][],
+) {
+  let cachedPage = -1
+  let cached = new Map<string, Uint8Array>()
+  return async (pageIndex: number, noteId: string): Promise<ReadableStream<Uint8Array>> => {
+    if (pageIndex !== cachedPage) {
+      cached = await readVerifiedNotePage(env, userId, attachmentPaths, pages[pageIndex] ?? [])
+      cachedPage = pageIndex
+    }
+    const bytes = cached.get(noteId)
+    if (!bytes) throw new Error(`A note changed while the backup was running: ${noteId}`)
+    return streamBytes(bytes)
   }
-  return streamBytes(bytes)
+}
+
+async function readVerifiedNotePage(
+  env: Env,
+  userId: string,
+  attachmentPaths: ReadonlyMap<string, string>,
+  refs: readonly PlannedNoteRef[],
+): Promise<Map<string, Uint8Array>> {
+  const out = new Map<string, Uint8Array>()
+  if (!refs.length) return out
+  // json_each 规避 D1 单语句 99 个绑定参数的上限（页大小为 100）。
+  const { results } = await env.DB.prepare(
+    `SELECT ${NOTE_COLUMNS_FULL} FROM notes n
+      WHERE n.user_id = ?1 AND n.id IN (SELECT value FROM json_each(?2))`,
+  ).bind(userId, JSON.stringify(refs.map((ref) => ref.id))).all<NoteRow>()
+  const byId = new Map(results.map((row) => [row.id, row]))
+  for (const ref of refs) {
+    const row = byId.get(ref.id)
+    if (!row || row.rev !== ref.rev) {
+      throw new Error(`A note changed while the backup was running: ${ref.path}`)
+    }
+    const bytes = encoder.encode(
+      renderNoteBody(row.content, ref.path, attachmentPaths, new Set(ref.attachmentIds)),
+    )
+    if ((await sha256Hex(bytes)) !== ref.sha256) {
+      throw new Error(`A note changed while the backup was running: ${ref.path}`)
+    }
+    out.set(ref.id, bytes)
+  }
+  return out
 }
 
 async function openVerifiedAttachment(
@@ -605,6 +892,41 @@ async function loadBackupSummaries(
     })
   }
   return entries.sort((a, b) => a.noteId.localeCompare(b.noteId))
+}
+
+/**
+ * 备份标签的展示属性。不存「哪篇笔记有哪些标签」：那层关联由正文 `#tag` 派生，
+ * 恢复时 `buildNoteDerivedStatements` 会自动重建，丢失的只是颜色与手动标记。
+ */
+async function loadBackupTags(
+  db: D1Database,
+  userId: string,
+): Promise<MarkdownBackupTagEntry[]> {
+  const { results } = await db
+    .prepare(
+      `SELECT name, color, is_manual FROM tags
+        WHERE user_id = ?1
+        ORDER BY name COLLATE NOCASE ASC
+        LIMIT ?2`,
+    )
+    .bind(userId, LIMITS.backupTagsMax)
+    .all<{ name: string; color: string | null; is_manual: number }>()
+
+  const entries: MarkdownBackupTagEntry[] = []
+  const seen = new Set<string>()
+  for (const row of results) {
+    const name = row.name.trim()
+    if (name.length > LIMITS.tagNameMaxLength || !isBackupTagName(name)) continue
+    const key = name.toLocaleLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    entries.push({
+      name,
+      color: row.color && /^#[0-9a-f]{6}$/i.test(row.color) ? row.color.toLowerCase() : null,
+      isManual: row.is_manual === 1,
+    })
+  }
+  return entries
 }
 
 async function staticFile(

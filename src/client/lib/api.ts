@@ -40,6 +40,7 @@ import type {
   TotpSetupInfo,
   TotpStatus,
   UserSettings,
+  ExportPlan,
 } from '@shared/types'
 import { publishBroadcast } from './db'
 import { getLocale, t, translateApiError } from './i18n'
@@ -77,6 +78,8 @@ interface RequestOptions {
   body?: unknown
   signal?: AbortSignal
   formData?: FormData
+  /** 原始请求体（上传文件时直接给 `File`/`Blob`，避免再包一层 multipart）。 */
+  rawBody?: BodyInit
   /** 毫秒；`0` 表示不限，默认 30s。断网时靠它快速失败，不会卡在浏览器自己的 TCP 超时上。 */
   timeoutMs?: number
 }
@@ -84,7 +87,7 @@ interface RequestOptions {
 const DEFAULT_TIMEOUT_MS = 30_000
 
 async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
-  const { method = 'GET', body, signal, formData, timeoutMs = DEFAULT_TIMEOUT_MS } = options
+  const { method = 'GET', body, signal, formData, rawBody, timeoutMs = DEFAULT_TIMEOUT_MS } = options
 
   // 已经知道离线时没必要再等 fetch 挂到超时。
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
@@ -99,6 +102,8 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   let payload: BodyInit | undefined
   if (formData) {
     payload = formData
+  } else if (rawBody !== undefined) {
+    payload = rawBody
   } else if (body !== undefined) {
     headers['Content-Type'] = 'application/json'
     payload = JSON.stringify(body)
@@ -224,37 +229,11 @@ async function fetchDownload(path: string, fallbackName: string): Promise<{ resp
   return { response, filename }
 }
 
-async function saveDownload(format: 'json' | 'zip'): Promise<void> {
-  if (format === 'zip') {
-    const picker = (window as Window & {
-      showSaveFilePicker?: (options: {
-        suggestedName: string
-        types: Array<{ description: string; accept: Record<string, string[]> }>
-      }) => Promise<FileSystemFileHandle>
-    }).showSaveFilePicker
-    if (picker) {
-      let handle: FileSystemFileHandle
-      try {
-        handle = await picker.call(window, {
-          suggestedName: `inkstone-backup-${new Date().toISOString().replace(/[-:TZ]/g, '').slice(0, 15)}.zip`,
-          types: [{ description: 'ZIP archive', accept: { 'application/zip': ['.zip'] } }],
-        })
-      } catch (error) {
-        if ((error as Error)?.name === 'AbortError') return
-        throw error
-      }
-      const { response } = await fetchDownload('/api/export?format=zip', 'inkstone-backup.zip')
-      if (!response.body) throw new ApiError(0, 'unknown', t('api.no_network_connection'))
-      const writable = await handle.createWritable()
-      await response.body.pipeTo(writable)
-      return
-    }
-
-    const { response, filename } = await fetchDownload('/api/export?format=zip', 'inkstone-backup.zip')
-    await saveResponseDownload(response, filename)
-    return
-  }
-
+/**
+ * 只下载 JSON 导出。ZIP 走 `export-archive.ts`：组包在浏览器完成，
+ * Worker 不碰 CRC32（Free 计划 10 ms 预算撑不住）。
+ */
+async function saveJsonExport(): Promise<void> {
   const { response, filename } = await fetchDownload('/api/export?format=json', 'inkstone-export.json')
   await saveResponseDownload(response, filename)
 }
@@ -452,12 +431,18 @@ export const api = {
       `/api/files${toQuery({ cursor })}`,
       { signal },
     ),
-    upload: (file: File, noteId?: string) => {
-      const form = new FormData()
-      form.append('file', file)
-      if (noteId) form.append('noteId', noteId)
+    upload: async (file: File, noteId?: string) => {
+      // 摘要必须在浏览器侧算：Worker 全量 SHA-256 在 Free 计划里约 30 ms，是 10 ms 预算的 3 倍。
+      // 算好随请求带上，由 R2 边写边校验，Worker 就只剩一次流透传。
+      const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer())
+      const sha256 = [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('')
       // 大文件在慢网下可能远超 30s，上传不设超时。
-      return request<Attachment>('/api/files', { method: 'POST', formData: form, timeoutMs: 0 })
+      return request<Attachment>(`/api/files/stream${toQuery({
+        filename: file.name || 'file',
+        mime: file.type,
+        noteId,
+        sha256,
+      })}`, { method: 'PUT', rawBody: file, timeoutMs: 0 })
     },
     remove: (id: string) => request<{ ok: true }>(`/api/files/${id}`, { method: 'DELETE' }),
     prune: () => request<{ removed: number; freedBytes: number }>('/api/files/prune', { method: 'POST', timeoutMs: 0 }),
@@ -545,7 +530,10 @@ export const api = {
   },
 
   transfer: {
-    save: saveDownload,
+    /** 只导出 JSON；ZIP 见 `lib/export-archive.ts`。 */
+    save: saveJsonExport,
+    /** 浏览器组包用的清单：只有元数据，字节在组包时逐条取。 */
+    plan: () => request<ExportPlan>('/api/export/plan', { timeoutMs: 0 }),
     import: (
       files: File[],
       conflict: 'skip' | 'newer' | 'duplicate' = 'newer',

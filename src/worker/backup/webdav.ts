@@ -1,7 +1,8 @@
 import type { TestConnectionResult, WebdavConfig } from '@shared/types'
 import type { Snapshot } from './snapshot'
-import { backupArchivePath, createBackupArchive } from './archive'
+import { backupSnapshotFiles } from './archive'
 import {
+  assertDeliveryFits,
   BACKUP_USER_AGENT,
   friendlyError,
   readResponseBytesWithinLimit,
@@ -114,73 +115,6 @@ async function ensureDirs(
   }
 }
 
-export async function webdavDeliver(
-  config: WebdavConfig,
-  secret: WebdavSecret,
-  snapshot: Snapshot,
-  signal?: AbortSignal,
-): Promise<DeliverResult> {
-  const base = baseUrl(config)
-  const auth = authHeader(config, secret)
-  const prefix = normalizeBackupPrefix(config.prefix ?? '')
-  const target = [prefix, backupArchivePath(snapshot)].filter(Boolean).join('/')
-  const targetDir = target.slice(0, target.lastIndexOf('/'))
-  await ensureDirs(base, auth, targetDir ? [targetDir] : [], new Set(), signal)
-
-  const archive = createBackupArchive(snapshot)
-  if (await webdavObjectMatches(base, auth, target, archive.byteLengthNumber, signal)) {
-    await archive.stream.cancel().catch(() => {})
-    return { files: 1, bytes: archive.byteLengthNumber }
-  }
-
-  const fixed = new FixedLengthStream(archive.byteLength)
-  const pump = archive.stream.pipeTo(fixed.writable, { signal })
-  const upload = webdavFetch(childUrl(base, target), {
-    method: 'PUT',
-    headers: {
-      Authorization: auth,
-      'Content-Type': 'application/zip',
-      Overwrite: 'T',
-      'User-Agent': BACKUP_USER_AGENT,
-    },
-    body: fixed.readable as unknown as BodyInit,
-    signal,
-  }, base.origin, false)
-  const [response] = await Promise.all([upload, pump])
-  await response.body?.cancel().catch(() => {})
-  if (!response.ok) {
-    if (response.status === 401) throw new Error("Incorrect username or password")
-    if (response.status === 403) throw new Error('Write access is missing')
-    if (response.status === 404) throw new Error(`Path not found: ${target}`)
-    if (response.status === 507) throw new Error('The server is out of storage')
-    throw new Error(`Upload ${archive.filename} failed: HTTP ${response.status}`)
-  }
-
-  return { files: 1, bytes: archive.byteLengthNumber }
-}
-
-async function webdavObjectMatches(
-  base: URL,
-  auth: string,
-  target: string,
-  expectedBytes: number,
-  signal?: AbortSignal,
-): Promise<boolean> {
-  const response = await webdavFetch(childUrl(base, target), {
-    method: 'HEAD',
-    headers: { Authorization: auth, 'User-Agent': BACKUP_USER_AGENT },
-    signal,
-  }, base.origin)
-  await response.body?.cancel().catch(() => {})
-  if (response.status === 404) return false
-  if (response.status === 405 || response.status === 501) return false
-  if (response.status === 401) throw new Error('Incorrect username or password')
-  if (response.status === 403) throw new Error('Read access is missing')
-  if (!response.ok) throw new Error(`Checking ${target} failed: HTTP ${response.status}`)
-  const size = Number(response.headers.get('Content-Length'))
-  return size === expectedBytes
-}
-
 export async function webdavTest(
   config: WebdavConfig,
   secret: WebdavSecret,
@@ -271,6 +205,264 @@ export async function webdavTest(
   } catch (err) {
     return { ok: false, message: friendlyError(err) }
   }
+}
+
+export async function webdavDeliverFiles(
+  config: WebdavConfig,
+  secret: WebdavSecret,
+  snapshot: Snapshot,
+  runDir: string,
+  signal?: AbortSignal,
+): Promise<DeliverResult> {
+  const base = baseUrl(config)
+  const auth = authHeader(config, secret)
+  const prefix = normalizeBackupPrefix(config.prefix ?? '')
+  const files = backupSnapshotFiles(snapshot)
+  const targets = files.map((file) => ({
+    file,
+    path: [prefix, runDir, file.path].filter(Boolean).join('/'),
+  }))
+
+  // 一次调用里建目录 + 上传要挤进 50 个子请求，先按预算拒绝而不是半途而废。
+  const dirs = new Set(targets.map((entry) => entry.path.slice(0, entry.path.lastIndexOf('/'))))
+  assertDeliveryFits(targets.length + dirs.size + 1)
+
+  await ensureDirs(base, auth, [...dirs], new Set(), signal)
+
+  let bytes = 0
+  for (const { file, path } of targets) {
+    await webdavPutFile(base, auth, path, file, signal)
+    bytes += file.byteLength
+  }
+  return { files: targets.length, bytes }
+}
+
+async function webdavPutFile(
+  base: URL,
+  auth: string,
+  path: string,
+  file: Uploadable,
+  signal?: AbortSignal,
+): Promise<void> {
+  const stream = await file.open()
+  const fixed = new FixedLengthStream(file.byteLength)
+  const pump = stream.pipeTo(fixed.writable, { signal })
+  const upload = webdavFetch(childUrl(base, path), {
+    method: 'PUT',
+    headers: {
+      Authorization: auth,
+      'Content-Type': file.contentType,
+      Overwrite: 'T',
+      'User-Agent': BACKUP_USER_AGENT,
+    },
+    body: fixed.readable as unknown as BodyInit,
+    signal,
+  }, base.origin, false)
+  const [response] = await Promise.all([upload, pump])
+  await finishPut(response, path)
+}
+
+/**
+ * 上传已取出的字节。直接传 Uint8Array 而不是包成流：
+ * 流式 body 会让运行时丢掉 Content-Length，部分服务端直接回 411。
+ */
+async function webdavPutBytes(
+  base: URL,
+  auth: string,
+  path: string,
+  bytes: Uint8Array,
+  contentType: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  const response = await webdavFetch(childUrl(base, path), {
+    method: 'PUT',
+    headers: {
+      Authorization: auth,
+      'Content-Type': contentType,
+      Overwrite: 'T',
+      'User-Agent': BACKUP_USER_AGENT,
+    },
+    body: bytes as unknown as BodyInit,
+    signal,
+  }, base.origin, false)
+  await finishPut(response, path)
+}
+
+async function finishPut(response: Response, path: string): Promise<void> {
+  await response.body?.cancel().catch(() => {})
+  if (response.ok) return
+  if (response.status === 401) throw new Error("Incorrect username or password")
+  if (response.status === 403) throw new Error('Write access is missing')
+  if (response.status === 404) throw new Error(`Path not found: ${path}`)
+  if (response.status === 507) throw new Error('The server is out of storage')
+  throw new Error(`Upload ${path} failed: HTTP ${response.status}`)
+}
+
+/** 一批待上传的字节。续跑时由调用方重放计划得到，不再依赖快照闭包。 */
+export interface BatchFile {
+  path: string
+  bytes: Uint8Array
+  contentType: string
+}
+
+/** 上传需要的最小信息：长度、类型、字节来源。整体与流式两条路径共用它。 */
+interface Uploadable {
+  byteLength: number
+  contentType: string
+  open: () => Promise<ReadableStream<Uint8Array>>
+}
+
+/**
+ * 上传一批文件，供跨调用续跑使用。
+ *
+ * 调用方按 `planBatchSize` 切分以保证子请求不超预算。
+ *
+ * 每批都重建本批文件的父目录：目录只能按本批路径推断，而不同批次可能落在
+ * 不同子目录（首批全是笔记、第二批才有附件），只靠首批建目录会让 `attachments/`
+ * 缺失、后续 PUT 直接 409；`ensureDirs` 容忍已存在的 405，重复调用是幂等的。
+ */
+export async function webdavPutBatch(
+  config: WebdavConfig,
+  secret: WebdavSecret,
+  runDir: string,
+  files: readonly BatchFile[],
+  signal?: AbortSignal,
+): Promise<{ files: number; bytes: number }> {
+  if (files.length === 0) return { files: 0, bytes: 0 }
+
+  const base = baseUrl(config)
+  const auth = authHeader(config, secret)
+  const prefix = normalizeBackupPrefix(config.prefix ?? '')
+  const fullPath = (path: string) => [prefix, runDir, path].filter(Boolean).join('/')
+
+  const dirs = new Set(
+    files.map((file) => fullPath(file.path).slice(0, fullPath(file.path).lastIndexOf('/'))),
+  )
+  await ensureDirs(base, auth, [...dirs], new Set(), signal)
+
+  let bytes = 0
+  for (const file of files) {
+    await webdavPutBytes(base, auth, fullPath(file.path), file.bytes, file.contentType, signal)
+    bytes += file.bytes.byteLength
+  }
+  return { files: files.length, bytes }
+}
+
+/**
+ * 列出备份根下的 run 目录与遗留 ZIP。`Depth: 1` 只取一层：目录各占一个 `href`，
+ * 遗留的单文件 ZIP 也在同一层。以远端实况为准，记账会漂移。
+ */
+export async function webdavListBackups(
+  config: WebdavConfig,
+  secret: WebdavSecret,
+  signal?: AbortSignal,
+): Promise<string[]> {
+  const entries = await webdavList(config, secret, joinBackupPath(config, 'backups'), signal)
+  return entries.map((entry) => `backups/${entry.name}`)
+}
+
+/** 列出某个 run 目录下的全部文件（相对备份根）。逐层递归，靠 `resourcetype` 区分目录。 */
+export async function webdavListDirFiles(
+  config: WebdavConfig,
+  secret: WebdavSecret,
+  dir: string,
+  signal?: AbortSignal,
+): Promise<string[]> {
+  const out: string[] = []
+  const basePath = joinBackupPath(config, dir)
+  const queue = [basePath]
+  let visited = 0
+
+  while (queue.length && visited < 40) {
+    visited++
+    const current = queue.shift()!
+    for (const entry of await webdavList(config, secret, current, signal)) {
+      const full = `${current}/${entry.name}`
+      if (entry.isDir) {
+        queue.push(full)
+        continue
+      }
+      // 相对备份根的路径：`backups/<stamp>/notes/x.md`
+      out.push(`${dir}${full.slice(basePath.length)}`)
+    }
+  }
+  return out
+}
+
+function joinBackupPath(config: WebdavConfig, path: string): string {
+  return [normalizeBackupPrefix(config.prefix ?? ''), path].filter(Boolean).join('/')
+}
+
+interface WebdavEntry {
+  name: string
+  isDir: boolean
+}
+
+/**
+ * 一次 PROPFIND Depth: 1，返回直接子项。`href` 可能是绝对 URL 或路径，且多半带自身，
+ * 所以按「以当前路径开头、后面恰剩一段」判定；目录靠 `resourcetype` 的 `collection` 识别。
+ */
+async function webdavList(
+  config: WebdavConfig,
+  secret: WebdavSecret,
+  path: string,
+  signal?: AbortSignal,
+): Promise<WebdavEntry[]> {
+  const base = baseUrl(config)
+  const response = await webdavFetch(childUrl(base, path), {
+    method: 'PROPFIND',
+    headers: {
+      Authorization: authHeader(config, secret),
+      Depth: '1',
+      'Content-Type': 'application/xml',
+      'User-Agent': BACKUP_USER_AGENT,
+    },
+    signal,
+  }, base.origin)
+  if (response.status === 404) {
+    await response.body?.cancel().catch(() => {})
+    return []
+  }
+  if (response.status === 401) throw new Error('Incorrect username or password')
+  if (!response.ok && response.status !== 207) {
+    await response.body?.cancel().catch(() => {})
+    throw new Error(`Listing ${path} failed: HTTP ${response.status}`)
+  }
+
+  const body = new TextDecoder().decode(await readResponseBytesWithinLimit(response, 2 * 1024 * 1024))
+  const self = `/${path.replace(/^\/+|\/+$/g, '')}/`
+  const out = new Map<string, WebdavEntry>()
+  // 每个 <response> 内部同时含 href 与 resourcetype，必须成对解析。
+  for (const match of body.matchAll(/<[^>]*:?response[\s>][\s\S]*?<\/[^>]*:?response>/gi)) {
+    const block = match[0]
+    const href = /<[^>]*:?href[^>]*>([\s\S]*?)<\/[^>]*:?href>/i.exec(block)?.[1]
+    if (!href) continue
+    const decoded = safeDecodeUri(decodeXmlText(href.trim()))
+    const index = decoded.indexOf(self)
+    if (index === -1) continue
+    // 自身只差一个结尾斜杠，所以去掉斜杠后剩余为空。
+    const rest = decoded.slice(index + self.length).replace(/\/+$/, '')
+    if (!rest || rest.includes('/')) continue
+    out.set(rest, { name: rest, isDir: /<[^>]*:?collection\b/i.test(block) })
+  }
+  return [...out.values()]
+}
+
+function safeDecodeUri(value: string): string {
+  try {
+    return decodeURIComponent(value)
+  } catch {
+    return value
+  }
+}
+
+function decodeXmlText(value: string): string {
+  return value
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&')
 }
 
 export async function webdavDeleteArchive(

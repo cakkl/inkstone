@@ -24,11 +24,14 @@ export function BackupSettings() {
     const [cachedRuns] = useSettingsResource(backupRunsResource);
     const runs = cachedRuns ?? [];
     const [editing, setEditing] = useState<BackupTarget | 'new' | null>(null);
-    const [running, setRunning] = useState(false);
+    const [submitting, setSubmitting] = useState(false);
     const [loadError, setLoadError] = useState<string | null>(null);
     const reloadEpoch = useRef(0);
     const runningRef = useRef(false);
     const mountedRef = useRef(true);
+    /** 服务端正在推进的备份（大账号分片），期间按钮保持加载态并持续轮询。 */
+    const activeRun = runs.find((r) => r.status === 'running');
+    const running = submitting || Boolean(activeRun);
     const reload = useCallback(async (force = true) => {
         if (!mountedRef.current)
             return;
@@ -54,25 +57,43 @@ export function BackupSettings() {
             reloadEpoch.current++;
         };
     }, [reload]);
+    // 分片备份在后台推进：只要还有 run 处于 running，就轮询到它结束。
+    useEffect(() => {
+        if (!activeRun)
+            return;
+        const timer = window.setInterval(() => { void reload(); }, 2000);
+        return () => window.clearInterval(timer);
+    }, [activeRun, reload]);
     const runBackup = async () => {
         if (runningRef.current)
             return;
         runningRef.current = true;
-        setRunning(true);
+        setSubmitting(true);
         try {
             const run = await api.backup.run();
             await reload();
             const ok = run.results.filter((r) => r.ok).length;
             const cleanupWarning = run.results.find((result) => result.warning)?.warning;
-            toast({
-                title: run.status === 'success'
-                    ? t("settings.backup_completed_value0_targets", { value0: ok }) : run.status === 'partial'
-                    ? t("settings.partially_completed_value0_value1", { value0: ok, value1: run.results.length }) : t("settings.backup_failed"),
-                description: run.status === 'success'
-                    ? cleanupWarning ? `${t("settings.backup_cleanup_warning")} ${translateServiceMessage(cleanupWarning)}` : t("settings.value0_notes_value1", { value0: run.noteCount, value1: formatBytes(run.bytes) }) : translateServiceMessage(run.results.find((r) => !r.ok)?.error) || t("settings.no_enabled_backup_targets"),
-                tone: run.status === 'success' ? cleanupWarning ? 'warning' : 'success' : run.status === 'partial' ? 'warning' : 'danger',
-                duration: 8000,
-            });
+            if (run.status === 'running') {
+                // 大账号分片上传：请求已经返回，剩下的由服务端闹钟推进。
+                toast({
+                    title: t("settings.backup_running", { value0: run.results.length }),
+                    description: t("settings.backup_running_hint"),
+                    tone: 'default',
+                    duration: 8000,
+                });
+            }
+            else {
+                toast({
+                    title: run.status === 'success'
+                        ? t("settings.backup_completed_value0_targets", { value0: ok }) : run.status === 'partial'
+                        ? t("settings.partially_completed_value0_value1", { value0: ok, value1: run.results.length }) : t("settings.backup_failed"),
+                    description: run.status === 'success'
+                        ? cleanupWarning ? `${t("settings.backup_cleanup_warning")} ${translateServiceMessage(cleanupWarning)}` : t("settings.value0_notes_value1", { value0: run.noteCount, value1: formatBytes(run.bytes) }) : translateServiceMessage(run.results.find((r) => !r.ok)?.error) || t("settings.no_enabled_backup_targets"),
+                    tone: run.status === 'success' ? cleanupWarning ? 'warning' : 'success' : run.status === 'partial' ? 'warning' : 'danger',
+                    duration: 8000,
+                });
+            }
         }
         catch (err) {
             toast({
@@ -86,7 +107,7 @@ export function BackupSettings() {
             backupRunsResource.invalidate();
             runningRef.current = false;
             if (mountedRef.current)
-                setRunning(false);
+                setSubmitting(false);
         }
     };
     if ((targets === null || cachedRuns === null) && loadError)
@@ -267,7 +288,7 @@ function TargetCard({ target, onEdit, onChanged, onPatch, onRemove, onRestore, }
                 setTesting(false);
             }
         }}>
-            {testing ? <Loader2 size={12} className="animate-[ink-spin_.7s_linear_infinite]"/> : t("settings.test")}
+            {t("settings.test")}
           </Button>
           <Tooltip label={t("common.edit")}>
             <IconButton label={t("common.edit")} size="sm" disabled={busy} onClick={onEdit}>
@@ -372,9 +393,8 @@ function TargetForm({ target, onClose, onSaved, }: {
                 bucket: form.bucket,
                 prefix: form.prefix,
                 pathStyle: form.pathStyle,
-                mode: 'archive',
             }
-            : { url: form.url, username: form.username, prefix: form.prefix, mode: 'archive' },
+            : { url: form.url, username: form.username, prefix: form.prefix },
         secret: type === 's3'
             ? { accessKeyId: secret.accessKeyId, secretAccessKey: secret.secretAccessKey }
             : { password: secret.password },
@@ -549,7 +569,8 @@ function RunRow({ run }: {
     run: BackupRun;
 }) {
     const [open, setOpen] = useState(false);
-    const tone = run.status === 'success' ? 'success' : run.status === 'partial' ? 'warning' : 'danger';
+    const tone = run.status === 'success' ? 'success' : run.status === 'partial' ? 'warning' : run.status === 'running' ? 'default' : 'danger';
+    const isRunning = run.status === 'running';
     const startedTime = useRelativeTime(run.startedAt);
     return (<li className="overflow-hidden rounded-[var(--r-md)] border border-[var(--border-subtle)] bg-[var(--bg-base)]">
       <button type="button" aria-expanded={open} onClick={() => setOpen((v) => !v)} className="flex w-full items-center gap-2.5 px-3 py-2 text-left transition-colors hover:bg-[var(--bg-hover)]">
@@ -557,9 +578,12 @@ function RunRow({ run }: {
             ? 'bg-[var(--success)]'
             : tone === 'warning'
                 ? 'bg-[var(--warning)]'
-                : 'bg-[var(--danger)]')}/>
+                : tone === 'default'
+                    ? 'bg-[var(--accent)] animate-pulse'
+                    : 'bg-[var(--danger)]')}/>
         <span className="min-w-0 flex-1 truncate text-[12px] text-[var(--text-secondary)]">
           {startedTime} · {run.trigger === 'cron' ? t("settings.scheduled") : t("settings.manual")}
+          {isRunning && <span className="ml-1.5 text-[var(--accent)]">{t("settings.backup_in_progress")}</span>}
         </span>
         <span className="shrink-0 text-[11px] tabular text-[var(--text-quaternary)]">
           {run.noteCount}{t("settings.notes")}{formatBytes(run.bytes)}
@@ -569,11 +593,14 @@ function RunRow({ run }: {
 
       {open && run.results.length > 0 && (<ul className="border-t border-[var(--border-subtle)] bg-[var(--bg-inset)] px-3 py-2">
           {run.results.map((result, index) => (<li key={`${result.targetId}-${index}`} className="flex items-start gap-2 py-1 text-[11.5px]">
-              {result.ok ? (<CheckCircle2 size={11} className="mt-0.5 shrink-0 text-[var(--success)]"/>) : (<AlertCircle size={11} className="mt-0.5 shrink-0 text-[var(--danger)]"/>)}
+              {isRunning ? (<Loader2 size={11} className="mt-0.5 shrink-0 animate-[ink-spin_.7s_linear_infinite] text-[var(--accent)]"/>) : result.ok ? (<CheckCircle2 size={11} className="mt-0.5 shrink-0 text-[var(--success)]"/>) : (<AlertCircle size={11} className="mt-0.5 shrink-0 text-[var(--danger)]"/>)}
               <span className="shrink-0 text-[var(--text-secondary)]">{result.targetName}</span>
               <span className="min-w-0 flex-1 text-[var(--text-quaternary)]">
-                {result.ok
-                    ? t("settings.value0_files_value1_value2", { value0: result.files, value1: formatBytes(result.bytes), value2: formatDuration(result.ms) }) : translateServiceMessage(result.error)}
+                {isRunning
+                    ? t("settings.backup_running_hint")
+                    : result.ok
+                        ? t("settings.value0_files_value1_value2", { value0: result.files, value1: formatBytes(result.bytes), value2: formatDuration(result.ms) })
+                        : translateServiceMessage(result.error) || t("settings.backup_failed")}
                 {result.warning && <span className="mt-1 block text-[var(--warning)]">{t("settings.backup_cleanup_warning")} {translateServiceMessage(result.warning)}</span>}
               </span>
             </li>))}

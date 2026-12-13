@@ -19,6 +19,9 @@ export interface Env {
 
   CREDENTIAL_VAULT?: DurableObjectNamespace
 
+  /** 大账号备份的续跑驱动，按 run id 分片。 */
+  BACKUP_RUNNER?: DurableObjectNamespace
+
   APP_NAME?: string
 
   PUBLIC_URL?: string

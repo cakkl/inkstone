@@ -4,6 +4,7 @@ import {
   backupManifestPath,
   backupSnapshotDir,
   completeManifestHash,
+  isBackupTagName,
   isSafeBackupPath,
   MARKDOWN_BACKUP_FORMAT,
   parseMarkdownBackupManifest,
@@ -37,9 +38,14 @@ import {
 import { enqueueNoteIndex } from '../mcp/ai-search'
 import {
   assertBundleCanBeRestored,
+  buildExportPlan,
   buildJsonExport,
   buildSnapshot,
+  exportOverflowMessage,
   formatStamp,
+  openAttachmentForBackup,
+  openNoteForExport,
+  snapshotExportOverflow,
 } from '../backup/snapshot'
 import { createBackupArchive } from '../backup/archive'
 import { sha256Hex } from '../lib/encoding'
@@ -125,6 +131,16 @@ transferRoutes.get('/export', async (c) => {
     }
 
     const snapshot = await buildSnapshot(c.env, userId)
+    // Free 计划单次请求只有 10 ms CPU；超限继续打包会被 exceededCpu 杀掉，
+    // 用户只看到一个 503。提前拒绝才能给出可操作的原因。
+    const overflow = snapshotExportOverflow(snapshot)
+    if (overflow !== null) {
+      throw new ApiError(413, 'payload_too_large', exportOverflowMessage(overflow), {
+        limitBytes: LIMITS.exportArchiveMaxBytes,
+        actualBytes: overflow,
+        hint: 'split',
+      })
+    }
     const archive = createBackupArchive(snapshot)
     const fixed = new FixedLengthStream(archive.byteLength)
     const completed = archive.stream.pipeTo(fixed.writable, { signal: abort.signal }).catch((error) => {
@@ -143,6 +159,44 @@ transferRoutes.get('/export', async (c) => {
   } finally {
     if (!streaming) await finish()
   }
+})
+
+/** 浏览器组包用的清单：只构建快照、返回条目元数据，不产 ZIP，因此没有 CRC32 成本。 */
+transferRoutes.get('/export/plan', async (c) => {
+  const userId = c.get('userId')
+  const snapshot = await buildSnapshot(c.env, userId)
+  const plan = await buildExportPlan(snapshot)
+  return c.json(plan, 200, { 'Cache-Control': 'private, no-store' })
+})
+
+/** 单篇笔记的备份内容。`path` 只影响调用方自己这份导出的目录结构。 */
+transferRoutes.get('/export/note/:id', async (c) => {
+  const userId = c.get('userId')
+  const id = c.req.param('id')
+  if (!isValidId(id)) throw ApiError.notFound('Note not found')
+  const { bytes, contentType } = await openNoteForExport(c.env, userId, id, c.req.query('path') ?? '')
+  return new Response(bytes as BodyInit, {
+    headers: { 'Content-Type': contentType, 'Cache-Control': 'private, no-store' },
+  })
+})
+
+/**
+ * 单份附件的原始字节，直接透传存储，不做全量校验和。
+ * 备份里附件按 sha256 去重且是原始字节，校验交给浏览器（组包时本来就要算 CRC32）。
+ */
+transferRoutes.get('/export/attachment/:id', async (c) => {
+  const userId = c.get('userId')
+  const id = c.req.param('id')
+  if (!isValidId(id)) throw ApiError.notFound('Attachment not found')
+  const object = await openAttachmentForBackup(c.env, userId, id)
+  return new Response(object.body as BodyInit, {
+    headers: {
+      'Content-Type': object.mime,
+      'Content-Length': String(object.size),
+      'X-Inkstone-Sha256': object.sha256,
+      'Cache-Control': 'private, no-store',
+    },
+  })
 })
 
 
@@ -451,7 +505,20 @@ async function importBackupFileBatch(
     }
     await importBackupMarkdown(c, userId, entry, text, manifest, ctx)
   }
+  // 标签必须在笔记之后：关联由正文 `#tag` 派生，笔记落库时才建出 tags 行，
+  // 这里再补上颜色与手动标记。
+  await restoreBackupTags(c.env.DB, userId, manifest)
   await restoreBackupSummaries(c.env.DB, userId, manifest, ctx)
+}
+
+/** 备份恢复的标签入口：只补展示属性，关联已由笔记派生重建。 */
+export async function restoreBackupTags(
+  db: D1Database,
+  userId: string,
+  manifest: MarkdownBackupManifest,
+): Promise<void> {
+  if (!manifest.tags?.length) return
+  await restoreTagMetadata(db, userId, manifest.tags)
 }
 
 /** 备份恢复的摘要入口：交给共用的 restoreSummaries，映射不到目标笔记就跳过。 */
@@ -1280,17 +1347,20 @@ async function restoreTagMetadata(
   userId: string,
   rawTags: unknown[],
 ): Promise<void> {
-  const byName = new Map<string, { id: string; name: string; color: string | null }>()
+  const byName = new Map<string, { id: string; name: string; color: string | null; isManual: number }>()
   for (const raw of rawTags) {
     if (!isRecord(raw) || typeof raw.name !== 'string') continue
     const name = raw.name.trim().replace(/^#+/, '')
-    if (!name || name.length > LIMITS.tagNameMaxLength || /[\s#]/.test(name)) continue
+    if (name.length > LIMITS.tagNameMaxLength || !isBackupTagName(name)) continue
     byName.set(name.toLocaleLowerCase(), {
       id: newId(),
       name,
+      // 与备份侧一致存小写，保证「备份 → 恢复 → 再备份」字节不变。
       color: typeof raw.color === 'string' && /^#[0-9a-f]{6}$/i.test(raw.color.trim())
-        ? raw.color.trim()
+        ? raw.color.trim().toLowerCase()
         : null,
+      // JSON 导出没有这个字段：沿用「导入即视为手动创建」的旧行为。
+      isManual: raw.isManual === undefined ? 1 : raw.isManual === true ? 1 : 0,
     })
   }
   if (!byName.size) return
@@ -1301,7 +1371,8 @@ async function restoreTagMetadata(
     db.prepare(
       `INSERT INTO tags (id, user_id, name, color, is_manual, created_at)
        SELECT json_extract(j.value, '$.id'), ?2,
-              json_extract(j.value, '$.name'), json_extract(j.value, '$.color'), 1, ?3
+              json_extract(j.value, '$.name'), json_extract(j.value, '$.color'),
+              json_extract(j.value, '$.isManual'), ?3
          FROM json_each(?1) AS j
         WHERE NOT EXISTS (
           SELECT 1 FROM tags existing
@@ -1315,7 +1386,12 @@ async function restoreTagMetadata(
            SELECT json_extract(j.value, '$.color') FROM json_each(?1) AS j
             WHERE json_extract(j.value, '$.name') = tags.name COLLATE NOCASE LIMIT 1
          )),
-         is_manual = 1
+         -- Only ever raise it: an existing manual tag must not be downgraded by an
+         -- auto-derived flag coming from a backup.
+         is_manual = MAX(is_manual, (
+           SELECT json_extract(j.value, '$.isManual') FROM json_each(?1) AS j
+            WHERE json_extract(j.value, '$.name') = tags.name COLLATE NOCASE LIMIT 1
+         ))
        WHERE user_id = ?2 AND EXISTS (
          SELECT 1 FROM json_each(?1) AS j
           WHERE json_extract(j.value, '$.name') = tags.name COLLATE NOCASE

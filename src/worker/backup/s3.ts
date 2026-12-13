@@ -2,8 +2,9 @@ import { AwsClient } from 'aws4fetch'
 import { truncateText } from '@shared/text-utils'
 import type { S3Config, TestConnectionResult } from '@shared/types'
 import type { Snapshot } from './snapshot'
-import { backupArchivePath, createBackupArchive } from './archive'
+import { backupSnapshotFiles } from './archive'
 import {
+  assertDeliveryFits,
   BACKUP_USER_AGENT,
   friendlyError,
   readResponseBytesWithinLimit,
@@ -21,9 +22,6 @@ export interface S3Secret {
   secretAccessKey?: string
 }
 
-const S3_MULTIPART_PART_BYTES = 8 * 1024 * 1024
-const S3_MULTIPART_PARTS_MAX = 10_000
-
 function client(secret: S3Secret, config: S3Config): AwsClient {
   if (!secret.accessKeyId || !secret.secretAccessKey) {
     throw new Error('Access Key or Secret Key is missing')
@@ -37,7 +35,6 @@ function client(secret: S3Secret, config: S3Config): AwsClient {
     initRetryMs: 100,
   })
 }
-
 
 export function objectUrl(config: S3Config, key: string): string {
   const region = normalizeS3Region(config.region)
@@ -65,289 +62,94 @@ function joinKey(...parts: (string | undefined)[]): string {
     .join('/')
 }
 
-export async function s3Deliver(
+export async function s3DeliverFiles(
   config: S3Config,
   secret: S3Secret,
   snapshot: Snapshot,
+  runDir: string,
   signal?: AbortSignal,
 ): Promise<DeliverResult> {
   const aws = client(secret, config)
   const prefix = normalizeBackupPrefix(config.prefix ?? '')
-  const key = joinKey(prefix, backupArchivePath(snapshot))
-  const archive = createBackupArchive(snapshot)
-  if (await s3ArchiveMatches(aws, config, key, archive.byteLengthNumber, snapshot.stamp, signal)) {
-    await archive.stream.cancel().catch(() => {})
-    return { files: 1, bytes: archive.byteLengthNumber }
-  }
+  const files = backupSnapshotFiles(snapshot)
+  assertDeliveryFits(files.length)
 
-  if (archive.byteLengthNumber <= S3_MULTIPART_PART_BYTES) {
-    const body = await readStreamExactly(archive.stream, archive.byteLengthNumber)
-    await putArchive(aws, config, key, body, snapshot.stamp, signal)
-  } else {
-    await multipartUpload(
-      aws,
-      config,
-      key,
-      archive.stream,
-      archive.byteLengthNumber,
-      snapshot.stamp,
-      signal,
-    )
+  let bytes = 0
+  for (const file of files) {
+    const key = joinKey(prefix, runDir, file.path)
+    await putObject(aws, config, key, await readAll(await file.open()), file.contentType, snapshot.stamp, signal)
+    bytes += file.byteLength
   }
-
-  return { files: 1, bytes: archive.byteLengthNumber }
+  return { files: files.length, bytes }
 }
 
-async function s3ArchiveMatches(
-  aws: AwsClient,
+/** 上传一批已取出的字节，供跨调用续跑使用。批大小由 `planBatchSize` 决定。 */
+export async function s3PutBatch(
   config: S3Config,
-  key: string,
-  expectedBytes: number,
-  stamp: string,
+  secret: S3Secret,
+  planStamp: string,
+  runDir: string,
+  files: readonly { path: string; bytes: Uint8Array; contentType: string }[],
   signal?: AbortSignal,
-): Promise<boolean> {
-  const response = await aws.fetch(objectUrl(config, key), {
-    method: 'HEAD',
-    signal,
-    redirect: 'manual',
-  })
-  if (response.status === 403 || response.status === 404) {
-    await response.body?.cancel().catch(() => {})
-    return false
+): Promise<{ files: number; bytes: number }> {
+  const aws = client(secret, config)
+  const prefix = normalizeBackupPrefix(config.prefix ?? '')
+
+  let bytes = 0
+  for (const file of files) {
+    const key = joinKey(prefix, runDir, file.path)
+    await putObject(aws, config, key, file.bytes, file.contentType, planStamp, signal)
+    bytes += file.bytes.byteLength
   }
-  if (!response.ok) throw new Error(await describeError(response, key))
-  const size = Number(response.headers.get('Content-Length'))
-  const storedStamp = response.headers.get('X-Amz-Meta-Inkstone-Snapshot')
-  await response.body?.cancel().catch(() => {})
-  return size === expectedBytes && (!storedStamp || storedStamp === stamp)
+  return { files: files.length, bytes }
 }
 
-function archiveHeaders(stamp: string): Record<string, string> {
-  return {
-    'Content-Type': 'application/zip',
-    'X-Amz-Meta-Inkstone-Backup': 'markdown-v3',
-    'X-Amz-Meta-Inkstone-Snapshot': stamp,
-    'User-Agent': BACKUP_USER_AGENT,
+async function readAll(stream: ReadableStream<Uint8Array>): Promise<Uint8Array> {
+  const chunks: Uint8Array[] = []
+  let total = 0
+  const reader = stream.getReader()
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    chunks.push(value)
+    total += value.byteLength
   }
+  const out = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    out.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return out
 }
 
-async function putArchive(
+/**
+ * 上传一个对象。body 必须是已知长度的字节：流式 body 会让运行时丢掉
+ * `Content-Length`，S3 兼容存储直接回 411 Length Required（R2 实测）。
+ */
+async function putObject(
   aws: AwsClient,
   config: S3Config,
   key: string,
   body: Uint8Array,
+  contentType: string,
   stamp: string,
   signal?: AbortSignal,
 ): Promise<void> {
   const response = await aws.fetch(objectUrl(config, key), {
     method: 'PUT',
     body: body as unknown as BodyInit,
-    headers: archiveHeaders(stamp),
+    headers: {
+      'Content-Type': contentType,
+      'X-Amz-Meta-Inkstone-Backup': 'markdown-v3',
+      'X-Amz-Meta-Inkstone-Snapshot': stamp,
+      'User-Agent': BACKUP_USER_AGENT,
+    },
     signal,
     redirect: 'manual',
   })
   if (!response.ok) throw new Error(await describeError(response, key))
   await response.body?.cancel().catch(() => {})
-}
-
-interface UploadedPart {
-  partNumber: number
-  etag: string
-}
-
-async function multipartUpload(
-  aws: AwsClient,
-  config: S3Config,
-  key: string,
-  stream: ReadableStream<Uint8Array>,
-  expectedBytes: number,
-  stamp: string,
-  signal?: AbortSignal,
-): Promise<void> {
-  let uploadId: string | null = null
-  try {
-    const started = await aws.fetch(multipartUrl(config, key, { uploads: null }), {
-      method: 'POST',
-      headers: archiveHeaders(stamp),
-      signal,
-      redirect: 'manual',
-    })
-    if (!started.ok) throw new Error(await describeError(started, key))
-    const startBody = await responseTextWithinLimit(started, 64 * 1024)
-    uploadId = decodeXmlText(/<UploadId>([\s\S]*?)<\/UploadId>/i.exec(startBody)?.[1] ?? '')
-    if (!uploadId) throw new Error(`S3 did not return a multipart upload ID (${key})`)
-
-    const parts: UploadedPart[] = []
-    let uploadedBytes = 0
-    for await (const body of streamParts(stream, S3_MULTIPART_PART_BYTES)) {
-      const partNumber = parts.length + 1
-      if (partNumber > S3_MULTIPART_PARTS_MAX) {
-        throw new Error(`The backup needs more than ${S3_MULTIPART_PARTS_MAX} S3 parts`)
-      }
-      const uploaded = await aws.fetch(multipartUrl(config, key, {
-        partNumber: String(partNumber),
-        uploadId,
-      }), {
-        method: 'PUT',
-        body: body as unknown as BodyInit,
-        headers: { 'User-Agent': BACKUP_USER_AGENT },
-        signal,
-        redirect: 'manual',
-      })
-      if (!uploaded.ok) throw new Error(await describeError(uploaded, key))
-      const etag = uploaded.headers.get('ETag')
-      await uploaded.body?.cancel().catch(() => {})
-      if (!etag) throw new Error(`S3 did not return an ETag for part ${partNumber} (${key})`)
-      parts.push({ partNumber, etag })
-      uploadedBytes += body.byteLength
-    }
-    if (!parts.length) throw new Error(`The backup ZIP was empty (${key})`)
-    if (uploadedBytes !== expectedBytes) throw new Error('The generated backup ZIP size changed')
-
-    const completeBody = new TextEncoder().encode(
-      `<CompleteMultipartUpload>${parts.map((part) =>
-        `<Part><PartNumber>${part.partNumber}</PartNumber><ETag>${escapeXml(part.etag)}</ETag></Part>`
-      ).join('')}</CompleteMultipartUpload>`,
-    )
-    const completed = await aws.fetch(multipartUrl(config, key, { uploadId }), {
-      method: 'POST',
-      body: completeBody as unknown as BodyInit,
-      headers: { 'Content-Type': 'application/xml', 'User-Agent': BACKUP_USER_AGENT },
-      signal,
-      redirect: 'manual',
-    })
-    const completedBody = await responseTextWithinLimit(completed, 64 * 1024)
-    if (!completed.ok || /<Error(?:\s|>)/i.test(completedBody)) {
-      const detail = /<Message>([\s\S]*?)<\/Message>/i.exec(completedBody)?.[1]
-      throw new Error(
-        detail
-          ? `S3 could not complete the multipart upload: ${decodeXmlText(detail)} (${key})`
-          : `S3 could not complete the multipart upload: HTTP ${completed.status} (${key})`,
-      )
-    }
-    uploadId = null
-  } finally {
-    if (uploadId) await abortMultipart(aws, config, key, uploadId)
-  }
-}
-
-async function abortMultipart(
-  aws: AwsClient,
-  config: S3Config,
-  key: string,
-  uploadId: string,
-): Promise<void> {
-  try {
-    const response = await aws.fetch(multipartUrl(config, key, { uploadId }), {
-      method: 'DELETE',
-      headers: { 'User-Agent': BACKUP_USER_AGENT },
-      signal: AbortSignal.timeout(10_000),
-      redirect: 'manual',
-    })
-    await response.body?.cancel().catch(() => {})
-    if (!response.ok && response.status !== 404) {
-      console.warn(`[inkstone] S3 multipart cleanup failed: HTTP ${response.status} (${key})`)
-    }
-  } catch (error) {
-    console.warn('[inkstone] S3 multipart cleanup failed:', friendlyError(error))
-  }
-}
-
-function multipartUrl(
-  config: S3Config,
-  key: string,
-  query: Record<string, string | null>,
-): string {
-  const url = new URL(objectUrl(config, key))
-  const entries = Object.entries(query)
-  if (entries.length === 1 && entries[0]![1] === null) {
-    url.search = entries[0]![0]
-  } else {
-    for (const [name, value] of entries) {
-      if (value !== null) url.searchParams.set(name, value)
-    }
-  }
-  return url.toString()
-}
-
-async function* streamParts(
-  stream: ReadableStream<Uint8Array>,
-  partBytes: number,
-): AsyncGenerator<Uint8Array> {
-  const reader = stream.getReader()
-  let buffer = new Uint8Array(partBytes)
-  let used = 0
-  let completed = false
-  try {
-    while (true) {
-      const { value, done } = await reader.read()
-      if (done) break
-      let offset = 0
-      while (offset < value.byteLength) {
-        const copied = Math.min(partBytes - used, value.byteLength - offset)
-        buffer.set(value.subarray(offset, offset + copied), used)
-        used += copied
-        offset += copied
-        if (used === partBytes) {
-          yield buffer
-          buffer = new Uint8Array(partBytes)
-          used = 0
-        }
-      }
-    }
-    if (used) yield buffer.slice(0, used)
-    completed = true
-  } finally {
-    if (!completed) await reader.cancel().catch(() => {})
-    reader.releaseLock()
-  }
-}
-
-async function readStreamExactly(
-  stream: ReadableStream<Uint8Array>,
-  expectedBytes: number,
-): Promise<Uint8Array> {
-  const output = new Uint8Array(expectedBytes)
-  const reader = stream.getReader()
-  let offset = 0
-  try {
-    while (true) {
-      const { value, done } = await reader.read()
-      if (done) break
-      if (offset + value.byteLength > output.byteLength) {
-        throw new Error('The generated backup ZIP exceeded its predicted size')
-      }
-      output.set(value, offset)
-      offset += value.byteLength
-    }
-  } finally {
-    reader.releaseLock()
-  }
-  if (offset !== expectedBytes) throw new Error('The generated backup ZIP size changed')
-  return output
-}
-
-async function responseTextWithinLimit(response: Response, limit: number): Promise<string> {
-  return new TextDecoder().decode(await readResponseBytesWithinLimit(response, limit))
-}
-
-function decodeXmlText(value: string): string {
-  return value
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&amp;/g, '&')
-    .trim()
-}
-
-function escapeXml(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&apos;')
 }
 
 export async function s3Test(
@@ -450,6 +252,139 @@ async function describeError(res: Response, key: string): Promise<string> {
 function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
   if (a.byteLength !== b.byteLength) return false
   return a.every((value, index) => value === b[index])
+}
+
+/**
+ * 列出备份根下的 run 目录与遗留 ZIP。以远端实况为准而不是本地记账：
+ * `delimiter=/` 把一层目录折进 `CommonPrefixes`（带结尾斜杠），根下旧 ZIP 在 `Contents`。
+ */
+export async function s3ListBackups(
+  config: S3Config,
+  secret: S3Secret,
+  signal?: AbortSignal,
+): Promise<string[]> {
+  const backupRoot = joinKey(normalizeBackupPrefix(config.prefix ?? ''), 'backups')
+  const out: string[] = []
+  let token: string | undefined
+
+  for (let page = 0; page < 5; page++) {
+    const body = await listObjects(config, secret, backupRoot, '/', token, signal)
+    // CommonPrefixes 的 Prefix 带结尾斜杠（delimiter 是 `/`），必须裁掉才对得上路径约定。
+    for (const raw of xmlCommonPrefixes(body)) out.push(toBackupPath(raw, backupRoot))
+    for (const raw of xmlObjectKeys(body)) out.push(toBackupPath(raw, backupRoot))
+
+    const truncated = /<[^>]*:?IsTruncated>\s*true\s*</i.test(body)
+    token = /<[^>]*:?NextContinuationToken>([\s\S]*?)</i.exec(body)?.[1]
+    if (!truncated || !token) break
+  }
+  return out.filter(Boolean)
+}
+
+/** 列出某个 run 目录下的全部对象（相对备份根）。目录传 `backups/<stamp>`。 */
+export async function s3ListDirFiles(
+  config: S3Config,
+  secret: S3Secret,
+  dir: string,
+  signal?: AbortSignal,
+): Promise<string[]> {
+  const backupRoot = joinKey(normalizeBackupPrefix(config.prefix ?? ''), 'backups')
+  const out: string[] = []
+  let token: string | undefined
+
+  for (let page = 0; page < 20; page++) {
+    const body = await listObjects(
+      config,
+      secret,
+      joinKey(backupRoot, dir.replace(/^backups\//, '')),
+      null,
+      token,
+      signal,
+    )
+    for (const raw of xmlObjectKeys(body)) out.push(toBackupPath(raw, backupRoot))
+
+    const truncated = /<[^>]*:?IsTruncated>\s*true\s*</i.test(body)
+    token = /<[^>]*:?NextContinuationToken>([\s\S]*?)</i.exec(body)?.[1]
+    if (!truncated || !token) break
+  }
+  return out.filter(Boolean)
+}
+
+async function listObjects(
+  config: S3Config,
+  secret: S3Secret,
+  prefix: string,
+  delimiter: '/' | null,
+  token: string | undefined,
+  signal?: AbortSignal,
+): Promise<string> {
+  const url = new URL(bucketUrl(config))
+  url.searchParams.set('list-type', '2')
+  url.searchParams.set('prefix', `${prefix}/`)
+  if (delimiter) url.searchParams.set('delimiter', delimiter)
+  if (token) url.searchParams.set('continuation-token', token)
+
+  const response = await client(secret, config).fetch(url.toString(), {
+    method: 'GET',
+    headers: { 'User-Agent': BACKUP_USER_AGENT },
+    signal,
+    redirect: 'manual',
+  })
+  if (!response.ok) throw new Error(await describeError(response, prefix))
+  return new TextDecoder().decode(await readResponseBytesWithinLimit(response, 1024 * 1024))
+}
+
+/**
+ * `<CommonPrefixes>` 块里的 `<Prefix>` 值（目录 key，带结尾斜杠）。
+ *
+ * 正则是字面量而不是拼接出来的：授权解析里用动态 `RegExp` 会被判 ReDoS，
+ * 而且块名/tag 本来就只有这两种组合。
+ */
+function xmlCommonPrefixes(body: string): string[] {
+  const out: string[] = []
+  const blocks = body.matchAll(/<[^>]*:?CommonPrefixes[\s>][\s\S]*?<\/[^>]*:?CommonPrefixes>/gi)
+  for (const block of blocks) {
+    const inner = /<[^>]*:?Prefix>([\s\S]*?)<\/[^>]*:?Prefix>/i.exec(block[0])
+    if (inner?.[1]) out.push(decodeXmlText(inner[1]))
+  }
+  return out
+}
+
+/** `<Contents>` 块里的 `<Key>` 值（对象 key）。 */
+function xmlObjectKeys(body: string): string[] {
+  const out: string[] = []
+  const blocks = body.matchAll(/<[^>]*:?Contents[\s>][\s\S]*?<\/[^>]*:?Contents>/gi)
+  for (const block of blocks) {
+    const inner = /<[^>]*:?Key>([\s\S]*?)<\/[^>]*:?Key>/i.exec(block[0])
+    if (inner?.[1]) out.push(decodeXmlText(inner[1]))
+  }
+  return out
+}
+
+/**
+ * 把 S3 返回的完整 key 裁成相对备份根的路径（`backups/<stamp>` 或 `backups/<name>.zip`），
+ * 并去掉结尾斜杠：`CommonPrefixes` 里的目录 key 一定带它。
+ */
+function toBackupPath(fullKey: string, backupRoot: string): string {
+  const prefix = `${backupRoot}/`
+  const relative = fullKey.startsWith(prefix) ? fullKey.slice(prefix.length) : fullKey
+  const trimmed = relative.replace(/\/+$/, '')
+  // 只认 `backups/` 下的条目，越界（前缀配错）时宁可不返回。
+  return trimmed ? `backups/${trimmed}` : ''
+}
+
+/** bucket 级地址，用于 ListObjects（`objectUrl` 是对象级）。 */
+function bucketUrl(config: S3Config): string {
+  const object = new URL(objectUrl(config, ''))
+  return object.toString().replace(/\/+$/, '')
+}
+
+function decodeXmlText(value: string): string {
+  return value
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&')
 }
 
 export async function s3DeleteArchive(

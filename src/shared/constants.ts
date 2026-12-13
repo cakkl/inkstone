@@ -18,6 +18,8 @@ export const LIMITS = {
   contentMaxBytes: 1_900_000,
   folderNameMaxLength: 120,
   tagNameMaxLength: 60,
+  /** 备份清单里最多记多少个标签，防止清单本身被异常数据撑爆。 */
+  backupTagsMax: 5000,
   folderDepthMax: 12,
   attachmentMaxBytes: 25 * 1024 * 1024,
   attachmentQuotaBytes: 1024 * 1024 * 1024,
@@ -27,6 +29,14 @@ export const LIMITS = {
   importBundleMaxBytes: 32 * 1024 * 1024,
   importArchiveEntriesMax: 2500,
   importArchiveExpandedMaxBytes: 80 * 1024 * 1024,
+  /**
+   * 服务端的 ZIP / JSON 导出上限（Free 10 ms CPU）。
+   * 实测：ZIP 约 3 ms 基线 + 6.5 ms/MiB，JSON 约 7 ms/MiB，留余量后 ZIP 取 512 KiB。
+   * 超限必须提前拒绝——被 exceededCpu 杀掉时连失败记录都写不进去。
+   * 界面上的 ZIP 已改由浏览器组包，这两个值只保护服务端导出端点。
+   */
+  exportArchiveMaxBytes: 512 * 1024,
+  exportJsonMaxBytes: 1024 * 1024,
   versionsPerNote: 50,
   backupRunsKept: 50,
   backupTargetsMax: 12,

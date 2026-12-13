@@ -82,6 +82,27 @@ describe('数据库初始化', () => {
     expect(initializeDatabase(env)).not.toBe(initializeDatabase(env))
   })
 
+  /** 续跑要用的表/列在旧库上必须能自动长出来，老用户不该手工迁移。 */
+  it('续跑所需的表与列在旧库上会自动补齐', async () => {
+    const sqlite = new DatabaseSync(':memory:')
+    expect(await initializeDatabase(makeEnv(sqlite))).toBeTruthy()
+
+    // 退回「迁移 24/25 还没跑过」的状态。
+    sqlite.exec('DROP TABLE backup_tasks')
+    sqlite.exec('ALTER TABLE backup_runs DROP COLUMN plan')
+    sqlite.exec('DELETE FROM schema_migrations WHERE version IN (24, 25)')
+    // 真实升级时迁移脚本变了，指纹随之失效；这里手动清掉缓存以模拟同一条路径。
+    sqlite.exec(`DELETE FROM app_meta WHERE key = 'database-state-v1'`)
+
+    expect(await initializeDatabase(makeEnv(sqlite))).toBeTruthy()
+
+    expect(tableColumns(sqlite, 'backup_runs')).toContain('plan')
+    expect(tableColumns(sqlite, 'backup_tasks')).toEqual([
+      'id', 'run_id', 'user_id', 'target_id', 'target_name', 'target_type',
+      'slot', 'done_files', 'files', 'bytes', 'status', 'error', 'warning', 'created_at', 'finished_at', 'phase',
+    ])
+  })
+
   it('初始化失败不写缓存，下一次调用会重新执行', async () => {
     const sqlite = new DatabaseSync(':memory:')
     const base = makeDb(sqlite)
