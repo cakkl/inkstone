@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { SCHEMA_STATEMENTS } from '../src/worker/db/schema'
 import type { Env } from '../src/worker/env'
 import { sha256Hex } from '../src/worker/lib/encoding'
-import { base64ToBytes, planBatchSize, type BackupPlan } from '../src/worker/backup/progress'
+import { planBatchSize, type BackupPlan } from '../src/worker/backup/progress'
 import { renderPlannedNotes } from '../src/worker/backup/snapshot'
 import { runBackupChunk } from '../src/worker/backup/runner'
 

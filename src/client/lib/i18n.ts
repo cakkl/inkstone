@@ -118,10 +118,10 @@ export function translateServiceMessage(message: string | null | undefined): str
     // 所以把提示与服务端原文一并带给用户。
     match = /^HTTP\s+(\d{3})\s*(?:·\s*([\s\S]+))?$/i.exec(message);
     if (match) {
-      const detail = (match[2] ?? '').replace(/\s*\([^)]*\)\s*$/, '').trim()
-      return detail
-        ? t('backup.service.http_error_with_detail', { status: match[1], detail })
-        : t('backup.service.http_error', { status: match[1] })
+        const detail = (match[2] ?? '').replace(/\s*\([^)]*\)\s*$/, '').trim();
+        return detail
+            ? t('backup.service.http_error_with_detail', { status: match[1], detail })
+            : t('backup.service.http_error', { status: match[1] });
     }
     const http = /HTTP\s+\d{3}/i.exec(message)?.[0];
     return `${t('backup.error.storage_service')}${http ? ` (${http})` : ''}`;

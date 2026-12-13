@@ -270,8 +270,8 @@ export async function s3ListBackups(
   for (let page = 0; page < 5; page++) {
     const body = await listObjects(config, secret, backupRoot, '/', token, signal)
     // CommonPrefixes 的 Prefix 带结尾斜杠（delimiter 是 `/`），必须裁掉才对得上路径约定。
-    for (const raw of xmlValues(body, 'CommonPrefixes', 'Prefix')) out.push(toBackupPath(raw, backupRoot))
-    for (const raw of xmlValues(body, 'Contents', 'Key')) out.push(toBackupPath(raw, backupRoot))
+    for (const raw of xmlCommonPrefixes(body)) out.push(toBackupPath(raw, backupRoot))
+    for (const raw of xmlObjectKeys(body)) out.push(toBackupPath(raw, backupRoot))
 
     const truncated = /<[^>]*:?IsTruncated>\s*true\s*</i.test(body)
     token = /<[^>]*:?NextContinuationToken>([\s\S]*?)</i.exec(body)?.[1]
@@ -300,7 +300,7 @@ export async function s3ListDirFiles(
       token,
       signal,
     )
-    for (const raw of xmlValues(body, 'Contents', 'Key')) out.push(toBackupPath(raw, backupRoot))
+    for (const raw of xmlObjectKeys(body)) out.push(toBackupPath(raw, backupRoot))
 
     const truncated = /<[^>]*:?IsTruncated>\s*true\s*</i.test(body)
     token = /<[^>]*:?NextContinuationToken>([\s\S]*?)</i.exec(body)?.[1]
@@ -333,15 +333,31 @@ async function listObjects(
   return new TextDecoder().decode(await readResponseBytesWithinLimit(response, 1024 * 1024))
 }
 
-/** 从 XML 里取出 `<block><tag>value</tag></block>` 的全部 value。容忍命名空间前缀。 */
-function xmlValues(body: string, block: string, tag: string): string[] {
-  const blocks = new RegExp(`<[^>]*:?${block}[\\s>][\\s\\S]*?</[^>]*:?${block}>`, 'gi')
-  const values: string[] = []
-  for (const match of body.matchAll(blocks)) {
-    const inner = new RegExp(`<[^>]*:?${tag}>([\\s\\S]*?)</[^>]*:?${tag}>`, 'i').exec(match[0])
-    if (inner?.[1]) values.push(decodeXmlText(inner[1]))
+/**
+ * `<CommonPrefixes>` 块里的 `<Prefix>` 值（目录 key，带结尾斜杠）。
+ *
+ * 正则是字面量而不是拼接出来的：授权解析里用动态 `RegExp` 会被判 ReDoS，
+ * 而且块名/tag 本来就只有这两种组合。
+ */
+function xmlCommonPrefixes(body: string): string[] {
+  const out: string[] = []
+  const blocks = body.matchAll(/<[^>]*:?CommonPrefixes[\s>][\s\S]*?<\/[^>]*:?CommonPrefixes>/gi)
+  for (const block of blocks) {
+    const inner = /<[^>]*:?Prefix>([\s\S]*?)<\/[^>]*:?Prefix>/i.exec(block[0])
+    if (inner?.[1]) out.push(decodeXmlText(inner[1]))
   }
-  return values
+  return out
+}
+
+/** `<Contents>` 块里的 `<Key>` 值（对象 key）。 */
+function xmlObjectKeys(body: string): string[] {
+  const out: string[] = []
+  const blocks = body.matchAll(/<[^>]*:?Contents[\s>][\s\S]*?<\/[^>]*:?Contents>/gi)
+  for (const block of blocks) {
+    const inner = /<[^>]*:?Key>([\s\S]*?)<\/[^>]*:?Key>/i.exec(block[0])
+    if (inner?.[1]) out.push(decodeXmlText(inner[1]))
+  }
+  return out
 }
 
 /**

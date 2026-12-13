@@ -881,7 +881,7 @@ if (noteId) {
     BASE + '/api/files/stream' + new URLSearchParams({
       filename: 'fake.png',
       mime: 'image/png',
-      noteId: noteId ?? '',
+      noteId,
       sha256: await sha256Hex(spoofedBytes),
     }),
     {
@@ -915,7 +915,7 @@ if (noteId) {
     BASE + '/api/files/stream' + new URLSearchParams({
       filename: 'e2e.txt',
       mime: 'text/plain',
-      noteId: noteId ?? '',
+      noteId,
       sha256: await sha256Hex(attachmentBytes),
     }),
     {

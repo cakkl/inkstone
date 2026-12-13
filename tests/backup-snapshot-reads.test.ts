@@ -5,8 +5,6 @@ import { SCHEMA_STATEMENTS } from '../src/worker/db/schema'
 import { buildSnapshot } from '../src/worker/backup/snapshot'
 import type { Env } from '../src/worker/env'
 
-const encoder = new TextEncoder()
-
 interface Harness {
   env: Env
   prepareCount: () => number
