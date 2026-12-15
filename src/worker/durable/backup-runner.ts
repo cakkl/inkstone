@@ -1,5 +1,6 @@
 import type { Env } from '../env'
 import { runBackupChunk } from '../backup/runner'
+import { withDurableExports } from '../lib/durable'
 
 /** 两批之间的间隔：给目标服务一点喘息，也避免连续打同一个远端。 */
 const NEXT_BATCH_DELAY_MS = 500
@@ -40,9 +41,12 @@ export class BackupRunner implements DurableObject {
     const runId = await this.state.storage.get<string>('runId')
     if (!runId) return
 
+    // 配置里不写 durableObject 绑定，DO 内的 env 不带入口注入的命名空间，需再包一次。
+    const env = withDurableExports(this.env, this.state)
+
     let more: boolean
     try {
-      more = await runBackupChunk(this.env, runId)
+      more = await runBackupChunk(env, runId)
     } catch (error) {
       // 单批的异常在 runBackupChunk 内部已落到任务行上；能走到这里说明是基础设施级错误。
       // 重试几次仍失败就放弃，剩下的由定时任务的陈旧清理标记为失败。
