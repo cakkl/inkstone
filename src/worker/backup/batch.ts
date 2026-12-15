@@ -1,19 +1,20 @@
 import type { S3Config, WebdavConfig } from '@shared/types'
+import { buildTar, type TarEntry } from '@shared/tar'
 import type { Env } from '../env'
 import { decryptSecret } from '../lib/crypto'
 import { sha256Hex } from '../lib/encoding'
 import { friendlyError, isTransientBackupError } from './common'
 import type { TargetRow } from './engine'
+import { base64ToBytes, planStepCount, type BackupPlan, type PlannedFile } from './progress'
 import { openAttachmentForBackup, plannedAttachmentPaths, renderPlannedNotes } from './snapshot'
-import { base64ToBytes, planBatchSize, type BackupPlan, type PlannedFile } from './progress'
 import { s3PutBatch, type S3Secret } from './s3'
 import { webdavPutBatch, type BatchFile, type WebdavSecret } from './webdav'
 
 export interface BatchProgress {
-  /** 本批实际传上去的文件数与字节数。 */
+  /** 本步实际传上去的文件数与字节数。 */
   files: number
   bytes: number
-  /** 传完这一批后还剩多少个文件。 */
+  /** 传完这一步后还剩多少步。 */
   remaining: number
 }
 
@@ -28,36 +29,36 @@ function safeParse(raw: string): S3Config & WebdavConfig {
   }
 }
 
-async function readAll(object: { body: ReadableStream<Uint8Array> }): Promise<Uint8Array> {
-  const chunks: Uint8Array[] = []
-  let total = 0
+/** 读一个对象体。长度已知时先分配再单次拷贝，避免 chunks 数组带来的第二次全量拷贝。 */
+async function readAll(
+  object: { body: ReadableStream<Uint8Array> },
+  byteLength: number,
+): Promise<Uint8Array> {
+  const out = new Uint8Array(byteLength)
   const reader = object.body.getReader()
+  let offset = 0
   for (;;) {
     const { done, value } = await reader.read()
     if (done) break
-    chunks.push(value)
-    total += value.byteLength
+    if (offset + value.byteLength > byteLength) throw new Error('An attachment changed size during the backup')
+    out.set(value, offset)
+    offset += value.byteLength
   }
-  const out = new Uint8Array(total)
-  let offset = 0
-  for (const chunk of chunks) {
-    out.set(chunk, offset)
-    offset += chunk.byteLength
-  }
+  if (offset !== byteLength) throw new Error('An attachment changed size during the backup')
   return out
 }
 
-/** 取出一个批次要上传的字节。笔记按批查询，附件逐个读。 */
-async function materializeBatch(
+/** 取出一个条目要写入卷的字节。笔记按批查询，附件逐个读。 */
+async function materializeEntries(
   env: Env,
   userId: string,
-  slice: readonly PlannedFile[],
+  files: readonly PlannedFile[],
   attachmentPaths: ReadonlyMap<string, string>,
-): Promise<BatchFile[]> {
-  const notes = await renderPlannedNotes(env, userId, slice, attachmentPaths)
+): Promise<TarEntry[]> {
+  const notes = await renderPlannedNotes(env, userId, files, attachmentPaths)
+  const entries: TarEntry[] = []
 
-  const batch: BatchFile[] = []
-  for (const file of slice) {
+  for (const file of files) {
     let bytes: Uint8Array
     if (file.inline !== undefined) {
       bytes = base64ToBytes(file.inline)
@@ -66,40 +67,38 @@ async function materializeBatch(
       if (!rendered) throw new Error(`A note disappeared during the backup: ${file.path}`)
       bytes = rendered
     } else if (file.attachmentId) {
-      bytes = await readAll(await openAttachmentForBackup(env, userId, file.attachmentId))
+      bytes = await readAll(await openAttachmentForBackup(env, userId, file.attachmentId), file.byteLength)
     } else {
       throw new Error(`The backup entry cannot be replayed: ${file.path}`)
     }
     if (bytes.byteLength !== file.byteLength) {
       throw new Error(`A file changed during the backup: ${file.path}`)
     }
-    // 笔记与小文件的字节是我们自己渲染的，可以直接比对摘要；
+    // 笔记与小文件是我们自己渲染的，可以直接比对摘要；
     // 附件动辄几十 MB，重算摘要的 CPU 不划算——它的长度与 R2 元数据已在读取时校验过。
     if (file.attachmentId === undefined && (await sha256Hex(bytes)) !== file.sha256) {
       throw new Error(`A file changed during the backup: ${file.path}`)
     }
-    batch.push({ path: file.path, bytes, contentType: file.contentType })
+    entries.push({ path: file.path, data: bytes })
   }
-  return batch
+  return entries
 }
 
 /**
- * 把计划里从 `from` 开始的一批文件传到目标上。
+ * 推进备份的一步。
  *
- * 续跑时快照已不在内存，字节靠计划里的定位重新取；
- * 长度或 `rev` 不符即失败——把过期内容写进备份比不传更糟。
+ * 步与卷一一对应，大文件各占一步，最后一步传控制文件（manifest / readme / COMPLETE）。
+ * 每卷打成一份独立可解压的 tar，因此一次调用只需要一次 PUT ——
+ * 这正是替换「每文件一次 PUT」的原因：公网 WebDAV 上单请求时延是主要成本。
  */
-export async function deliverBackupBatch(
+export async function deliverBackupStep(
   env: Env,
   userId: string,
   target: TargetRow,
   plan: BackupPlan,
-  from: number,
+  step: number,
   signal: AbortSignal,
 ): Promise<BatchProgress> {
-  const slice = plan.files.slice(from, from + planBatchSize(plan.files, from))
-  if (!slice.length) return { files: 0, bytes: 0, remaining: 0 }
-
   const config = safeParse(target.config)
   const secret = target.secret
     ? await decryptSecret<S3Secret & WebdavSecret>(env, target.id, target.secret)
@@ -108,18 +107,48 @@ export async function deliverBackupBatch(
     throw new Error('Backup credentials could not be decrypted. Enter them again in Settings')
   }
 
-  const batch = await materializeBatch(env, userId, slice, plannedAttachmentPaths(plan.files))
+  const stepCount = planStepCount(plan)
+  const mtime = Math.floor(Date.now() / 1000)
+  const volumeCount = plan.volumes.length
+  const externals = plan.externals ?? []
+
+  let batch: BatchFile[]
+  if (step < volumeCount) {
+    const volume = plan.volumes[step]!
+    const slice = volume.indexes.map((index) => plan.files[index]!)
+    const entries = await materializeEntries(env, userId, slice, plannedAttachmentPaths(plan.files))
+    batch = [{
+      path: volume.path,
+      bytes: buildTar(entries, mtime),
+      contentType: 'application/x-tar',
+    }]
+  } else if (step < volumeCount + externals.length) {
+    // 超过单卷字节上限的文件：原字节直传。还原方看到的就是同路径的普通文件，
+    // 与卷内条目无差别，因此 manifest 不需要任何额外标记。
+    const file = plan.files[externals[step - volumeCount]!]!
+    const [entry] = await materializeEntries(env, userId, [file], plannedAttachmentPaths(plan.files))
+    batch = [{ path: file.path, bytes: entry!.data, contentType: file.contentType }]
+  } else {
+    // 控制文件：内联小文件直接落盘，体积可忽略
+    batch = plan.files
+      .filter((file) => file.inline !== undefined)
+      .map((file) => ({
+        path: file.path,
+        bytes: base64ToBytes(file.inline!),
+        contentType: file.contentType,
+      }))
+  }
 
   const result = await withRetry(() => (
     target.type === 's3'
       ? s3PutBatch(config, secret, plan.stamp, plan.runDir, batch, signal)
-      : webdavPutBatch(config, secret, plan.runDir, batch, signal)
+      : webdavPutBatch(config, secret, plan.runDir, batch, signal, { skipMkdir: step > 0 })
   ))
 
   return {
     files: result.files,
     bytes: result.bytes,
-    remaining: plan.files.length - from - result.files,
+    remaining: stepCount - step - 1,
   }
 }
 

@@ -11,6 +11,7 @@ import { useNotes } from '../../store/notes';
 import { AttachmentManager } from '../attachments/AttachmentManager';
 import { t } from "../../lib/i18n";
 import { restoreMarkdownBackupFolder } from '../../lib/backup-import';
+import { unpackBackupFiles } from '../../lib/tar-unpack';
 import { exportBackup } from '../../lib/export-archive';
 import { useSettingsResource } from './resource';
 import { statsResource } from './resources';
@@ -179,7 +180,9 @@ export function DataSettings() {
                 return;
             await run('restore-backup', async () => {
                 try {
-                    const result = await restoreMarkdownBackupFolder(files, (batch, manifest, paths) => api.transfer.import(batch, 'newer', { manifest, paths }));
+                    // 备份产物是每卷一份 tar；先解成普通文件，还原流程无需感知 tar。
+                    const unpacked = await unpackBackupFiles(files);
+                    const result = await restoreMarkdownBackupFolder(unpacked, (batch, manifest, paths) => api.transfer.import(batch, 'newer', { manifest, paths }));
                     await reportImport(result);
                 }
                 catch (err) {

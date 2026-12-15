@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { SCHEMA_STATEMENTS } from '../src/worker/db/schema'
 import type { Env } from '../src/worker/env'
 import { sha256Hex } from '../src/worker/lib/encoding'
-import { planBatchSize, type BackupPlan } from '../src/worker/backup/progress'
+import { planStepCount, planVolumes, type BackupPlan } from '../src/worker/backup/progress'
 import { renderPlannedNotes } from '../src/worker/backup/snapshot'
 import { runBackupChunk } from '../src/worker/backup/runner'
 
@@ -15,6 +15,10 @@ import { runBackupChunk } from '../src/worker/backup/runner'
  */
 
 const uploads: string[] = []
+const retentionCalls = vi.hoisted(() => ({
+  record: vi.fn(async () => {}),
+  prune: vi.fn(async () => ({ deleted: 0, more: false })),
+}))
 
 vi.mock('../src/worker/lib/crypto', () => ({
   decryptSecret: vi.fn(async () => ({ username: 'user', password: 'pass' })),
@@ -34,7 +38,10 @@ vi.mock('../src/worker/backup/s3', () => ({
   s3DeleteArchive: vi.fn(async () => {}),
   s3Test: vi.fn(),
 }))
-vi.mock('../src/worker/backup/retention', () => ({ retainSuccessfulBackup: vi.fn(async () => {}) }))
+vi.mock('../src/worker/backup/retention', () => ({
+  recordSuccessfulBackup: retentionCalls.record,
+  pruneOldBackups: retentionCalls.prune,
+}))
 
 let sqlite: DatabaseSync
 let env: Env
@@ -81,11 +88,15 @@ async function plan(db: Env): Promise<BackupPlan> {
     attachmentCount: 0,
     bytes: files.reduce((sum, file) => sum + file.byteLength, 0),
     files,
+    volumes: planVolumes(files),
   }
 }
 
 beforeEach(async () => {
   uploads.length = 0
+  retentionCalls.record.mockClear()
+  retentionCalls.prune.mockReset()
+  retentionCalls.prune.mockResolvedValue({ deleted: 0, more: false })
   vi.stubGlobal('crypto', webcrypto)
   sqlite = new DatabaseSync(':memory:')
   sqlite.exec(SCHEMA_STATEMENTS.join(';'))
@@ -145,23 +156,30 @@ const taskRow = () => sqlite.prepare(`SELECT * FROM backup_tasks WHERE id = 'tas
 const runRow = () => sqlite.prepare(`SELECT * FROM backup_runs WHERE id = ?`).get(RUN_ID)
 
 describe('chunked backup continuation', () => {
-  it('never puts more than a batch worth of files in one invocation', async () => {
-    const files = (await plan(env)).files
-    const first = planBatchSize(files, 0)
-    expect(first).toBeLessThan(files.length)
-    // 一批的文件数加上一次批量读笔记的查询，必须留在 50 个以内。
-    expect(first + 1).toBeLessThanOrEqual(50)
+  /**
+   * 卷 tar 的核心收益：一个上传步骤只发一次 PUT。
+   * 散文件时代 70 篇笔记要 70 次请求，公网 WebDAV 上会拖到十几分钟。
+   */
+  it('packs every note into volumes instead of one request per file', async () => {
+    const built = await plan(env)
+    expect(built.volumes).toHaveLength(1)
+    expect(built.volumes[0]!.indexes).toHaveLength(NOTE_COUNT)
+    // 1 卷 + 1 次控制文件
+    expect(planStepCount(built)).toBe(2)
   })
 
-  it('finishes a 70-note backup across several invocations', async () => {
-    let invocations = 0
+  it('finishes a 70-note backup across the volume steps', async () => {
+    // 循环计数的是「还要继续」的次数：2 步 = 1 次继续 + 1 次收尾。
+    let calls = 0
     while (await runBackupChunk(env, RUN_ID)) {
-      invocations += 1
-      expect(invocations).toBeLessThan(20)
+      calls += 1
+      expect(calls).toBeLessThan(20)
     }
+    calls += 1
 
-    expect(invocations).toBeGreaterThan(1)
-    expect(uploads).toHaveLength(NOTE_COUNT + 1)
+    // 一步一卷，最后一步传控制文件
+    expect(calls).toBe(2)
+    expect(uploads).toEqual(['part-001.tar', 'COMPLETE'])
     // COMPLETE 必须是最后一次上传，否则还原方会把半份备份当成完整快照。
     expect(uploads.at(-1)).toBe('COMPLETE')
     // 任务推进到全部完成就删掉，用户不会看到「永远进行中」。
@@ -169,12 +187,46 @@ describe('chunked backup continuation', () => {
 
     const run = runRow()!
     expect(run.status).toBe('success')
-    expect(Number(run.file_count)).toBe(NOTE_COUNT + 1)
     // 收尾时计划要清掉，避免长期占着几 MB 的 D1 行。
     expect(run.plan).toBeNull()
     // 耗时必须来自「建任务 → 任务收尾」，不能是写死的 0——否则界面会显示「0毫秒」。
     const detail = JSON.parse(String(run.detail)) as { ms: number }[]
     expect(detail[0]!.ms).toBeGreaterThanOrEqual(5000)
+    // 登记与清理只在全部传完之后跑一次。
+    expect(retentionCalls.record).toHaveBeenCalledOnce()
+    expect(retentionCalls.prune).toHaveBeenCalledOnce()
+  })
+
+  /**
+   * 清理失败不能把已经成功的备份改判为失败——那会让人以为没备份成、
+   * 于是再跑一遍，白白多传一次。
+   */
+  it('keeps the backup successful when old-backup cleanup fails', async () => {
+    retentionCalls.prune.mockRejectedValueOnce(new Error('Delete denied: HTTP 403'))
+
+    while (await runBackupChunk(env, RUN_ID)) {
+      // 推到全部结束
+    }
+
+    const run = runRow()!
+    expect(run.status).toBe('success')
+    const detail = JSON.parse(String(run.detail)) as { ok: boolean; warning?: string }[]
+    expect(detail[0]!.ok).toBe(true)
+    expect(detail[0]!.warning).toContain('Delete denied')
+  })
+
+  /** 交付失败时不能登记成功，也不能触发清理。 */
+  it('does not record or prune when delivery fails', async () => {
+    const { webdavPutBatch } = await import('../src/worker/backup/webdav')
+    vi.mocked(webdavPutBatch).mockRejectedValueOnce(new Error('Upload failed: HTTP 403'))
+
+    while (await runBackupChunk(env, RUN_ID)) {
+      // 推到失败收尾
+    }
+
+    expect(retentionCalls.record).not.toHaveBeenCalled()
+    expect(retentionCalls.prune).not.toHaveBeenCalled()
+    expect(runRow()!.status).toBe('failed')
   })
 
   it('resumes from the recorded progress instead of restarting', async () => {

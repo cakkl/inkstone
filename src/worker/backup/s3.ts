@@ -1,15 +1,12 @@
 import { AwsClient } from 'aws4fetch'
 import { truncateText } from '@shared/text-utils'
 import type { S3Config, TestConnectionResult } from '@shared/types'
-import type { Snapshot } from './snapshot'
-import { backupSnapshotFiles } from './archive'
 import {
-  assertDeliveryFits,
   BACKUP_USER_AGENT,
   friendlyError,
   readResponseBytesWithinLimit,
-  type DeliverResult,
 } from './common'
+import { forEachConcurrent } from './concurrency'
 import {
   normalizeBackupPrefix,
   normalizeS3Region,
@@ -62,28 +59,7 @@ function joinKey(...parts: (string | undefined)[]): string {
     .join('/')
 }
 
-export async function s3DeliverFiles(
-  config: S3Config,
-  secret: S3Secret,
-  snapshot: Snapshot,
-  runDir: string,
-  signal?: AbortSignal,
-): Promise<DeliverResult> {
-  const aws = client(secret, config)
-  const prefix = normalizeBackupPrefix(config.prefix ?? '')
-  const files = backupSnapshotFiles(snapshot)
-  assertDeliveryFits(files.length)
-
-  let bytes = 0
-  for (const file of files) {
-    const key = joinKey(prefix, runDir, file.path)
-    await putObject(aws, config, key, await readAll(await file.open()), file.contentType, snapshot.stamp, signal)
-    bytes += file.byteLength
-  }
-  return { files: files.length, bytes }
-}
-
-/** 上传一批已取出的字节，供跨调用续跑使用。批大小由 `planBatchSize` 决定。 */
+/** 上传一批已取出的字节，供跨调用续跑使用。批内并发 3。 */
 export async function s3PutBatch(
   config: S3Config,
   secret: S3Secret,
@@ -96,31 +72,12 @@ export async function s3PutBatch(
   const prefix = normalizeBackupPrefix(config.prefix ?? '')
 
   let bytes = 0
-  for (const file of files) {
+  await forEachConcurrent(files, 3, async (file) => {
     const key = joinKey(prefix, runDir, file.path)
     await putObject(aws, config, key, file.bytes, file.contentType, planStamp, signal)
     bytes += file.bytes.byteLength
-  }
+  })
   return { files: files.length, bytes }
-}
-
-async function readAll(stream: ReadableStream<Uint8Array>): Promise<Uint8Array> {
-  const chunks: Uint8Array[] = []
-  let total = 0
-  const reader = stream.getReader()
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) break
-    chunks.push(value)
-    total += value.byteLength
-  }
-  const out = new Uint8Array(total)
-  let offset = 0
-  for (const chunk of chunks) {
-    out.set(chunk, offset)
-    offset += chunk.byteLength
-  }
-  return out
 }
 
 /**

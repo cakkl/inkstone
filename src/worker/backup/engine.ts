@@ -1,4 +1,3 @@
-import { mergeSettings } from '@shared/constants'
 import { truncateText } from '@shared/text-utils'
 import type {
   BackupRun,
@@ -14,9 +13,7 @@ import { ApiError } from '../lib/errors'
 import { newId } from '../lib/id'
 import { acquireLease } from '../lib/lease'
 import { buildSnapshot, type Snapshot } from './snapshot'
-import { backupRunDir, backupSnapshotFiles } from './archive'
-import { friendlyError, isTransientBackupError, fitsInOneRun } from './common'
-import { forEachConcurrent } from './concurrency'
+import { friendlyError } from './common'
 import {
   buildBackupPlan,
   createRunTasks,
@@ -25,23 +22,8 @@ import {
   saveRunPlan,
   updateTargetStates,
 } from './progress'
-import {
-  s3DeliverFiles,
-  s3DeleteArchive,
-  s3ListBackups,
-  s3ListDirFiles,
-  s3Test,
-  type S3Secret,
-} from './s3'
-import {
-  webdavDeliverFiles,
-  webdavDeleteArchive,
-  webdavListBackups,
-  webdavListDirFiles,
-  webdavTest,
-  type WebdavSecret,
-} from './webdav'
-import { pruneOldBackups, recordSuccessfulBackup } from './retention'
+import { s3Test, type S3Secret } from './s3'
+import { webdavTest, type WebdavSecret } from './webdav'
 
 export interface TargetRow {
   id: string
@@ -85,17 +67,19 @@ function safeParse(raw: string): S3Config & WebdavConfig {
   }
 }
 
-const TARGET_TIMEOUT_MIN_MS = 12 * 60_000
-const TARGET_TIMEOUT_MAX_MS = 2 * 60 * 60_000
-const BACKUP_LEASE_TTL_MS = 30 * 60_000
-const BACKUP_LEASE_RENEW_MS = 5 * 60_000
+/**
+ * 备份租约 TTL 与续期间隔。走 DO 后持锁只有秒级。
+ * 取短值是因为**客户端断开时 worker 被中断、`finally` 里的 release 跑不到**：
+ * 30 分钟的旧 TTL 会让一次误刷新把备份锁死在 409 里半小时。
+ */
+const BACKUP_LEASE_TTL_MS = 2 * 60_000
+const BACKUP_LEASE_RENEW_MS = 30_000
 const TEST_TIMEOUT_MS = 20_000
 
 export interface RunOptions {
   trigger: 'manual' | 'cron'
   targetIds?: string[]
 }
-
 
 export async function runBackup(env: Env, userId: string, options: RunOptions): Promise<BackupRun> {
   // 分片备份的租约只覆盖「落盘 + 起跑」这一段，剩下的由闹钟推进，
@@ -184,34 +168,11 @@ async function runBackupUnlocked(
     return failed
   }
 
-  const user = await env.DB.prepare(`SELECT settings FROM users WHERE id = ?1`).bind(userId).first<{ settings: string }>()
-  const retentionCount = mergeSettings(user ? safeParse(user.settings) : {}).backup.retentionCount
-
-  const files = backupSnapshotFiles(snapshot)
-  if (!fitsInOneRun(files.length)) {
-    return await startChunkedRun(env, userId, runId, startedAt, options.trigger, targets, snapshot)
-  }
-
-  const results = new Array<BackupTargetResult>(targets.length)
-  await forEachConcurrent(targets, 2, async (target, index) => {
-    results[index] = await deliverToTarget(env, target, snapshot, retentionCount)
-  })
-
-  const okCount = results.filter((r) => r.ok).length
-  const run: BackupRun = {
-    id: runId,
-    trigger: options.trigger,
-    status: okCount === results.length ? 'success' : okCount === 0 ? 'failed' : 'partial',
-    startedAt,
-    finishedAt: Date.now(),
-    noteCount: snapshot.noteCount,
-    fileCount: results.reduce((sum, r) => sum + r.files, 0),
-    bytes: results.reduce((sum, r) => sum + r.bytes, 0),
-    results,
-  }
-
-  await recordOutcomeSafely(env, userId, run, targets)
-  return run
+  // 一律交给 DO 续跑。单发路径会把「构建 tar + PUT + 清理」塞进一个 HTTP 请求：
+  // 公网 WebDAV 上一次 PUT 可能几十秒，期间前端只有转圈，用户刷新导致请求被取消
+  // 而租约仍在，之后每次点击都是 409。走 DO 则先落库 `running` 再返回，
+  // 前端能立刻提示，刷新后也能从 runs 列表看到进行中。
+  return await startChunkedRun(env, userId, runId, startedAt, options.trigger, targets, snapshot)
 }
 
 /**
@@ -304,92 +265,6 @@ async function startChunkedRun(
   }
 
   return running
-}
-
-async function deliverToTarget(
-  env: Env,
-  target: TargetRow,
-  snapshot: Snapshot,
-  retentionCount: number,
-): Promise<BackupTargetResult> {
-  const started = Date.now()
-  const base: Omit<BackupTargetResult, 'ok' | 'files' | 'bytes' | 'ms' | 'error'> = {
-    targetId: target.id,
-    targetName: target.name,
-    targetType: target.type,
-  }
-
-  try {
-    const config = safeParse(target.config)
-    const secret = target.secret
-      ? await decryptSecret<S3Secret & WebdavSecret>(env, target.id, target.secret)
-      : null
-    if (!secret) {
-      throw new Error('Backup credentials could not be decrypted. Enter them again in Settings')
-    }
-
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const controller = new AbortController()
-      const timer = setTimeout(() => controller.abort(), targetTimeoutMs(snapshot))
-      try {
-        const runDir = backupRunDir(snapshot)
-        const runFiles = backupSnapshotFiles(snapshot)
-        const outcome =
-          target.type === 's3'
-            ? await s3DeliverFiles(config, secret, snapshot, runDir, controller.signal)
-            : await webdavDeliverFiles(config, secret, snapshot, runDir, controller.signal)
-        let warning: string | undefined
-        try {
-          await recordSuccessfulBackup(env.DB, target, snapshot, runDir, runFiles.map((file) => file.path))
-          const cleanup = AbortSignal.any([controller.signal, AbortSignal.timeout(60_000)])
-          const signal = () => AbortSignal.any([cleanup, AbortSignal.timeout(10_000)])
-          const isS3 = target.type === 's3'
-          const pruned = await pruneOldBackups(env.DB, target, retentionCount, {
-            listBackups: () => isS3
-              ? s3ListBackups(config, secret, signal())
-              : webdavListBackups(config, secret, signal()),
-            listFiles: (dir) => isS3
-              ? s3ListDirFiles(config, secret, dir, signal())
-              : webdavListDirFiles(config, secret, dir, signal()),
-            remove: (path) => isS3
-              ? s3DeleteArchive(config, secret, path, signal())
-              : webdavDeleteArchive(config, secret, path, signal()),
-          })
-          // 单次调用删不完很常见（6 个 68 文件的旧目录要 400+ 个子请求）。
-          // 续跑路径会交给 DO 闹钟继续；这里只能如实告知。
-          if (pruned.more) {
-            warning = 'Old backup cleanup will continue after the next successful backup'
-          }
-        } catch (error) {
-          warning = truncateText(friendlyError(error), 1000)
-        }
-        return { ...base, ok: true, files: outcome.files, bytes: outcome.bytes, ms: Date.now() - started, error: null, ...(warning ? { warning } : {}) }
-      } catch (error) {
-        if (attempt > 0 || !isTransientBackupError(error)) throw error
-      } finally {
-        clearTimeout(timer)
-      }
-    }
-    throw new Error('Backup transfer did not complete')
-  } catch (err) {
-    return {
-      ...base,
-      ok: false,
-      files: 0,
-      bytes: 0,
-      ms: Date.now() - started,
-      error: truncateText(friendlyError(err), 1000),
-    }
-  }
-}
-
-function targetTimeoutMs(snapshot: Snapshot): number {
-  const transferBudget = snapshot.bytes / (128 * 1024) * 1000
-  const requestBudget = (snapshot.payloadFiles.length + 2) * 500
-  return Math.min(
-    TARGET_TIMEOUT_MAX_MS,
-    Math.max(TARGET_TIMEOUT_MIN_MS, 5 * 60_000 + transferBudget + requestBudget),
-  )
 }
 
 async function loadTargets(env: Env, userId: string, ids?: string[]): Promise<TargetRow[]> {

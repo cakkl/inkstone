@@ -80,6 +80,13 @@ export function t(key: MessageKey, params?: Params): string {
     });
 }
 export function translateApiError(code: string, fallback: string): string {
+    // 服务端带了具体原因且字典里有对应翻译时，优先用它。
+    // `conflict` 覆盖的场景很广（备份在跑、目标被改、标题冲突……），
+    // 一律压成通用文案会把唯一的线索丢掉 —— 例如备份占用会显示成
+    // 「内容已在别处修改」，用户根本看不出是备份还在跑。
+    const specific = fallback ? englishMessageKeys.get(fallback) : undefined;
+    if (specific && (code === 'conflict' || code === 'bad_request'))
+        return t(specific);
     const key = apiCodeMessages[code];
     if (key)
         return t(key);

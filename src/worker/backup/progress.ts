@@ -7,8 +7,8 @@ import type { BackupFileKind, Snapshot } from './snapshot'
 /**
  * 一次备份的可续跑计划。
  *
- * 散文件备份每个文件一次 PUT，而 Free 每次调用只有 50 个子请求，
- * 所以「传哪些文件」得先落盘、后续每次只推进一批。
+ * 数据（笔记 + 附件）打成若干卷 tar，每卷一次 PUT；
+ * `manifest.json` / `README.txt` / `COMPLETE` 作为小文件单独内联。
  * 计划里只有元数据与重放定位，不存字节——`rev` 不符即失败。
  */
 export interface PlannedFile {
@@ -26,47 +26,91 @@ export interface PlannedFile {
   attachmentIds?: string[]
   /** 附件的重放定位。 */
   attachmentId?: string
+  /** 太大而无法进卷（见 `VOLUME_MAX_BYTES`）：单独一次 PUT，原字节直传。 */
+  external?: boolean
+}
+
+/** 一卷 tar：内含一组数据文件（笔记/附件），解压后即 `notes/` 与 `attachments/`。
+ *
+ * 按条目切而不按字节切 —— 每卷都是完整可解压的 tar，多卷解到同一目录即自然合并。
+ */
+export interface PlannedVolume {
+  /** 卷文件名，如 `part-001.tar`。 */
+  path: string
+  /** 该卷包含的 `files` 下标（升序）。 */
+  indexes: number[]
+  /** 卷内数据字节合计（不含 tar 头，用于预算）。 */
+  bytes: number
 }
 
 export interface BackupPlan {
   stamp: string
   runDir: string
   files: PlannedFile[]
+  volumes: PlannedVolume[]
+  /** 单独 PUT 的大文件在 `files` 里的下标。旧版落盘的计划没有这个字段。 */
+  externals?: number[]
   noteCount: number
   attachmentCount: number
   bytes: number
 }
 
-/** 单批可用的子请求数。Free 每次调用 50 个，留余量给任务读写、解凭据与收尾。 */
-const BATCH_SUBREQUEST_BUDGET = 34
-
-/** 上传 1 次；附件还要多一次 D1 与一次 R2 读取。笔记查询按批合并，单独计一次。 */
-function entryCost(file: PlannedFile): number {
-  if (file.inline !== undefined) return 1
-  if (file.attachmentId) return 3
-  return 1
-}
+/**
+ * 每卷最多条目数。上限来自 tar 构造 CPU：500 条约 3.5–3.9 ms（线上），
+ * 加 D1 读取与渲染 1–3 ms 仍在 10 ms 内；2000 条到 13–14.5 ms 就超预算。
+ */
+export const VOLUME_MAX_ENTRIES = 500
 
 /**
- * 这一批能放多少个文件。
- *
- * 不能按固定条数切：附件一条要 3 个子请求，30 条就超额度。
- * 按实际开销累加，并保证至少取一条（否则再贵的文件也永远卡住）。
+ * 每卷数据字节上限。tar 构造是 O(字节)：线上约 4 ms/MiB，再加渲染与 D1 就顶到
+ * Free 的 10 ms 了。更大的单个文件走 `external`（原字节直传，不做 tar 拷贝）。
  */
-export function planBatchSize(files: readonly PlannedFile[], from: number): number {
-  let cost = 0
-  let count = 0
-  let noteQueryCounted = false
-  for (let i = from; i < files.length; i++) {
-    const file = files[i]
-    const noteQuery = file.noteId !== undefined && !noteQueryCounted ? 1 : 0
-    const next = cost + entryCost(file) + noteQuery
-    if (count > 0 && next > BATCH_SUBREQUEST_BUDGET) break
-    cost = next
-    if (noteQuery) noteQueryCounted = true
-    count++
+export const VOLUME_MAX_BYTES = 2 * 1024 * 1024
+
+/** 卷数上限。60 卷 × 500 条约 3 万篇；再多就该提示用户分批备份。 */
+export const VOLUME_MAX_COUNT = 60
+
+/** 控制文件（readme / manifest / complete）：不进卷，单独 PUT。 */
+function isControlFile(file: PlannedFile): boolean {
+  return file.kind === 'readme' || file.kind === 'manifest' || file.kind === 'complete'
+}
+
+/** 把数据文件按条目数/字节切成卷。 */
+export function planVolumes(files: readonly PlannedFile[]): PlannedVolume[] {
+  const volumes: PlannedVolume[] = []
+  let current: PlannedVolume | null = null
+
+  for (let index = 0; index < files.length; index++) {
+    const file = files[index]!
+    if (isControlFile(file) || file.external) continue
+
+    const tooMany = current !== null && current.indexes.length >= VOLUME_MAX_ENTRIES
+    const tooBig = current !== null && current.bytes + file.byteLength > VOLUME_MAX_BYTES
+    if (!current || tooMany || tooBig) {
+      if (volumes.length >= VOLUME_MAX_COUNT) {
+        throw new Error(
+          'This notebook is too large for one backup run. '
+          + 'Reduce the number of notes or attachments, or wait for volume splitting.',
+        )
+      }
+      current = { path: volumePath(volumes.length), indexes: [], bytes: 0 }
+      volumes.push(current)
+    }
+    current.indexes.push(index)
+    current.bytes += file.byteLength
   }
-  return count
+
+  return volumes
+}
+
+/** 卷文件名：`part-001.tar`，序号从 1 开始便于人读。 */
+export function volumePath(index: number): string {
+  return `part-${String(index + 1).padStart(3, '0')}.tar`
+}
+
+/** 一次备份需要推进多少步：每卷一步、每个大文件一步，最后一步传控制文件。 */
+export function planStepCount(plan: BackupPlan): number {
+  return plan.volumes.length + (plan.externals?.length ?? 0) + 1
 }
 
 /** 把快照转成可持久化的计划。内联只给 readme/manifest/complete：按尺寸内联会让 D1 行膨胀。 */
@@ -95,7 +139,11 @@ export async function buildBackupPlan(snapshot: Snapshot): Promise<BackupPlan> {
       continue
     }
     if (file.source?.type === 'attachment') {
-      planned.push({ ...base, attachmentId: file.source.id })
+      planned.push({
+        ...base,
+        attachmentId: file.source.id,
+        external: file.byteLength > VOLUME_MAX_BYTES,
+      })
       continue
     }
     throw new Error(`The backup entry cannot be replayed: ${file.path}`)
@@ -104,6 +152,8 @@ export async function buildBackupPlan(snapshot: Snapshot): Promise<BackupPlan> {
     stamp: snapshot.stamp,
     runDir: `backups/${snapshot.stamp}`,
     files: planned,
+    volumes: planVolumes(planned),
+    externals: planned.flatMap((file, index) => (file.external ? [index] : [])),
     noteCount: snapshot.noteCount,
     attachmentCount: snapshot.attachmentCount,
     bytes: snapshot.bytes,
@@ -175,6 +225,7 @@ export interface BackupTaskRow {
   target_type: 'webdav' | 's3'
   /** 该目标在本轮 `backup_runs.detail` 数组里的下标。 */
   slot: number
+  /** 已完成的步数（一步 = 一卷 tar，或最后的控制文件）。 */
   done_files: number
   files: number
   bytes: number

@@ -1,8 +1,12 @@
 import type { TargetRow } from './engine'
 
-/** 清理是独立调用（续跑时由 DO 闹钟驱动），不占上传预算；50 的上限留余量给列表与写入。 */
+/** 清理是独立调用（续跑时由 DO 闹钟驱动），不占上传预算；50 的上限留余量给状态写入。 */
 const CLEANUP_SUBREQUEST_BUDGET = 40
-
+/**
+ * 列一个 run 目录的子请求数（从清理预算里扣）。WebDAV 每层一个 PROPFIND、
+ * S3 每页一次 ListObjects；实测 1–2 次，取 3 留余量。不计入会让「列目录 + 删文件」越限。
+ */
+const LIST_DIR_SUBREQUESTS = 3
 const RUN_DIR_RE = /^backups\/\d{8}-\d{6}-\d{3}$/
 const LEGACY_ZIP_RE = /^backups\/inkstone-backup-\d{8}-\d{6}-\d{3}\.zip$/
 
@@ -56,6 +60,9 @@ export async function recordSuccessfulBackup(
 /**
  * 删掉超出 `keep` 的旧备份，直到预算用完。每轮重新列远端，因此可重复执行、
  * 也能跨调用续跑（上轮删到一半中断，下轮从现状继续）；`keep <= 0` 表示全部保留。
+ *
+ * 失败的 run 会在远端留下半份目录，但从未登记进 `backup_archives`。
+ * 这些残骸必须先删且**不占 keep 名额**——否则它们会挤掉真正的历史备份。
  */
 export async function pruneOldBackups(
   db: D1Database,
@@ -69,19 +76,37 @@ export async function pruneOldBackups(
   let budget = CLEANUP_SUBREQUEST_BUDGET - 1
   const all = await remote.listBackups()
 
-  const doomed = all
-    .filter((path) => RUN_DIR_RE.test(path) || LEGACY_ZIP_RE.test(path))
-    // Newest first: the stamp is fixed-width, so string order is time order (legacy ZIPs too).
-    .sort((a, b) => stampOf(b).localeCompare(stampOf(a)))
-    .slice(keep)
+  const candidates = all.filter((path) => RUN_DIR_RE.test(path) || LEGACY_ZIP_RE.test(path))
+
+  // 只有已经存在成功记录时才把「未登记的目录」当残骸：
+  // 记账表被清空或换过配置时，不能一次性删光远端所有目录。
+  const known = await db.prepare(
+    `SELECT archive_path FROM backup_archives WHERE user_id = ?1 AND target_id = ?2`,
+  ).bind(target.user_id, target.id).all<{ archive_path: string }>()
+  const knownPaths = new Set(known.results.map((row) => row.archive_path))
+  const orphanSet = knownPaths.size
+    ? new Set(candidates.filter((path) => !knownPaths.has(path)))
+    : new Set<string>()
+
+  const orphans = [...orphanSet]
+  const doomed = [
+    ...orphans,
+    // 成功备份按 stamp 倒序保留最新 `keep` 个。stamp 定长，字符串序即时间序。
+    ...candidates
+      .filter((path) => !orphanSet.has(path))
+      .sort((a, b) => stampOf(b).localeCompare(stampOf(a)))
+      .slice(keep),
+  ]
 
   let deleted = 0
 
   for (const dir of doomed) {
     const legacyZip = LEGACY_ZIP_RE.test(dir)
     const leaves = legacyZip ? [dir] : await remote.listFiles(dir).catch(() => [])
-    budget -= 1
-    if (budget <= 0) return { deleted, more: true }
+    // 列目录本身也花子请求（WebDAV 每层一个 PROPFIND），必须从预算里扣。
+    budget -= legacyZip ? 1 : LIST_DIR_SUBREQUESTS
+    // 至少删一个：否则列目录太贵时会在这个目录上永久打转。
+    if (budget <= 0) budget = 1
 
     // 完整删掉一个 run 需要 `文件数 + 1` 次操作（目录本身）。装不下就尽量删、
     // 剩下的留给下一次调用；这里报「已完成」会让空目录永远留在远端。

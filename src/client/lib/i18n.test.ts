@@ -90,3 +90,31 @@ describe('translateServiceMessage', () => {
     expect(translate('HTTP 403')).toContain('403')
   })
 })
+
+describe('translateApiError', () => {
+  let translateApi: typeof import('./i18n').translateApiError
+
+  beforeEach(async () => {
+    localStorage.setItem('inkstone-locale', 'zh-CN')
+    const mod = await import('./i18n')
+    await mod.initI18n()
+    translateApi = mod.translateApiError
+  })
+
+  it('falls back to the code message when the server sends nothing specific', () => {
+    expect(translateApi('conflict', '')).toBe('内容已在别处修改，请刷新后重试')
+    expect(translateApi('not_found', '')).toBe('请求的内容不存在')
+  })
+
+  /** 真机回归：`conflict` 曾一律显示成「内容已在别处修改」，用户看不出是备份在跑。 */
+  it('keeps the specific server reason for a conflict', () => {
+    expect(translateApi('conflict', 'A backup is still running. Wait for it to finish'))
+      .toBe('已有备份正在进行，请等它结束')
+    expect(translateApi('conflict', 'A backup or export is already running. Try again later'))
+      .toBe('已有备份或导出正在进行，请稍后再试')
+  })
+
+  it('still uses the generic message for unknown conflict reasons', () => {
+    expect(translateApi('conflict', 'Some brand new server reason')).toBe('内容已在别处修改，请刷新后重试')
+  })
+})
