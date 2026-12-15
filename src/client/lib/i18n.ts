@@ -113,9 +113,11 @@ export function translateServiceMessage(message: string | null | undefined): str
     match = /^Path not found:\s*(.+)$/i.exec(message);
     if (match)
         return t('backup.service.path_not_found', { path: match[1] });
-    match = /^Upload\s+(.+?)\s+failed:\s*HTTP\s+(\d{3})$/i.exec(message);
+    match = /^Upload\s+(.+?)\s+failed:\s*HTTP\s+(\d{3})(?:\s*·\s*([\s\S]+))?$/i.exec(message);
     if (match)
-        return t('backup.service.upload_failed', { path: match[1], status: match[2] });
+        return match[3]
+            ? t('backup.service.upload_failed_with_detail', { path: match[1], status: match[2], detail: match[3] })
+            : t('backup.service.upload_failed', { path: match[1], status: match[2] });
     match = /^Read and write succeeded, but the test file could not be removed:\s*HTTP\s+(\d{3})$/i.exec(message);
     if (match)
         return t('backup.service.cleanup_failed', { status: match[1] });

@@ -155,6 +155,14 @@ afterEach(() => { sqlite.close(); vi.unstubAllGlobals() })
 const taskRow = () => sqlite.prepare(`SELECT * FROM backup_tasks WHERE id = 'task'`).get()
 const runRow = () => sqlite.prepare(`SELECT * FROM backup_runs WHERE id = ?`).get(RUN_ID)
 
+/** 把重试前的 20 秒等待短路掉（整轮的中止定时器照常保留）。 */
+function skipRetryWait(): void {
+  const realSetTimeout = globalThis.setTimeout
+  vi.stubGlobal('setTimeout', (fn: () => void, ms?: number) => (
+    ms === 20_000 ? (fn(), 0 as never) : realSetTimeout(fn, ms)
+  ))
+}
+
 describe('chunked backup continuation', () => {
   /**
    * 卷 tar 的核心收益：一个上传步骤只发一次 PUT。
@@ -171,7 +179,7 @@ describe('chunked backup continuation', () => {
   it('finishes a 70-note backup across the volume steps', async () => {
     // 循环计数的是「还要继续」的次数：2 步 = 1 次继续 + 1 次收尾。
     let calls = 0
-    while (await runBackupChunk(env, RUN_ID)) {
+    while ((await runBackupChunk(env, RUN_ID)).more) {
       calls += 1
       expect(calls).toBeLessThan(20)
     }
@@ -204,7 +212,7 @@ describe('chunked backup continuation', () => {
   it('keeps the backup successful when old-backup cleanup fails', async () => {
     retentionCalls.prune.mockRejectedValueOnce(new Error('Delete denied: HTTP 403'))
 
-    while (await runBackupChunk(env, RUN_ID)) {
+    while ((await runBackupChunk(env, RUN_ID)).more) {
       // 推到全部结束
     }
 
@@ -220,7 +228,7 @@ describe('chunked backup continuation', () => {
     const { webdavPutBatch } = await import('../src/worker/backup/webdav')
     vi.mocked(webdavPutBatch).mockRejectedValueOnce(new Error('Upload failed: HTTP 403'))
 
-    while (await runBackupChunk(env, RUN_ID)) {
+    while ((await runBackupChunk(env, RUN_ID)).more) {
       // 推到失败收尾
     }
 
@@ -241,11 +249,92 @@ describe('chunked backup continuation', () => {
     expect(new Set(uploads).size).toBe(uploads.length)
   })
 
+  /** 524 之后立刻重试会撞 423 锁：必须先等，且失败原文要进日志。 */
+  it('waits and retries when the target is reported as locked', async () => {
+    const { webdavPutBatch } = await import('../src/worker/backup/webdav')
+    vi.mocked(webdavPutBatch).mockClear()
+    vi.mocked(webdavPutBatch).mockRejectedValueOnce(
+      new Error('Upload backups/20261212-000000-000/part-001.tar failed: HTTP 423 · Locked'),
+    )
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    skipRetryWait()
+
+    try {
+      // 只推这一批：重试成功就算过，后面的控制文件步骤不影响这条断言。
+      expect((await runBackupChunk(env, RUN_ID)).more).toBe(true)
+
+      // 第一次失败 + 重试成功，各发一次 PUT。
+      expect(webdavPutBatch).toHaveBeenCalledTimes(2)
+      expect(warn).toHaveBeenCalled()
+      expect(uploads).toEqual(['part-001.tar'])
+      expect(taskRow()!.error).toBeNull()
+    } finally {
+      vi.unstubAllGlobals()
+      warn.mockRestore()
+    }
+  })
+
+  /** 524（125 s 读超时）不该作废整轮：`done_files` 不前进，下一次闹钟从同一步重来。 */
+  it('retries the failed step later instead of failing the whole run', async () => {
+    const { webdavPutBatch } = await import('../src/worker/backup/webdav')
+    vi.mocked(webdavPutBatch).mockClear()
+    const timeout = new Error('Upload backups/20261212-000000-000/part-001.tar failed: HTTP 524 · error code: 524')
+    // 本次调用内的重试也用完 ⇒ 这一步失败。
+    vi.mocked(webdavPutBatch).mockRejectedValueOnce(timeout).mockRejectedValueOnce(timeout)
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    skipRetryWait()
+
+    try {
+      const first = await runBackupChunk(env, RUN_ID)
+      // 还有活，但要等一会儿（给 Koofr 时间解锁）。
+      expect(first).toEqual({ more: true, delayMs: 60_000 })
+      expect(taskRow()!.status).toBe('running')
+      expect(taskRow()!.done_files).toBe(0)
+      expect(taskRow()!.attempts).toBe(1)
+
+      // 下一次闹钟：从同一步重来并成功，计数清零。
+      const second = await runBackupChunk(env, RUN_ID)
+      expect(second).toEqual({ more: true, delayMs: 0 })
+      expect(taskRow()!.done_files).toBe(1)
+      expect(taskRow()!.attempts).toBe(0)
+      expect(taskRow()!.error).toBeNull()
+      expect(uploads).toEqual(['part-001.tar'])
+    } finally {
+      vi.unstubAllGlobals()
+      warn.mockRestore()
+    }
+  })
+
+  /** 重试次数有上限：一直失败就落到失败结局，不能无限重试。 */
+  it('stops after the configured number of attempts', async () => {
+    const { webdavPutBatch } = await import('../src/worker/backup/webdav')
+    vi.mocked(webdavPutBatch).mockClear()
+    vi.mocked(webdavPutBatch).mockRejectedValue(
+      new Error('Upload backups/20261212-000000-000/part-001.tar failed: HTTP 524 · error code: 524'),
+    )
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    skipRetryWait()
+
+    try {
+      while ((await runBackupChunk(env, RUN_ID)).more) {
+        // 推到失败收尾
+      }
+
+      // 3 次步骤尝试 × 每次调用内 2 次 PUT。
+      expect(webdavPutBatch).toHaveBeenCalledTimes(6)
+      expect(runRow()!.status).toBe('failed')
+      expect(JSON.parse(String(runRow()!.detail))[0].error).toContain('524')
+    } finally {
+      vi.unstubAllGlobals()
+      warn.mockRestore()
+    }
+  })
+
   it('keeps the task when the plan is gone so the run is not silently lost', async () => {
     sqlite.prepare(`UPDATE backup_runs SET plan = NULL WHERE id = ?`).run(RUN_ID)
     const more = await runBackupChunk(env, RUN_ID)
 
-    expect(more).toBe(false)
+    expect(more.more).toBe(false)
     expect(uploads).toHaveLength(0)
     expect(runRow()!.status).toBe('failed')
     expect(JSON.parse(String(runRow()!.detail))[0].error).toContain('plan expired')

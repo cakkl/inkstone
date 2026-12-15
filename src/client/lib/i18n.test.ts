@@ -89,6 +89,14 @@ describe('translateServiceMessage', () => {
   it('falls back to the plain status message when there is no detail', () => {
     expect(translate('HTTP 403')).toContain('403')
   })
+
+  /** 上传失败的原文（如 Koofr 的 423 `Locked`）要跟着走，否则只剩一个状态码。 */
+  it('keeps the server detail of a failed upload', () => {
+    const text = translate('Upload backups/stamp/part-002.tar failed: HTTP 423 · Locked')
+    expect(text).toContain('part-002.tar')
+    expect(text).toContain('423')
+    expect(text).toContain('Locked')
+  })
 })
 
 describe('translateApiError', () => {

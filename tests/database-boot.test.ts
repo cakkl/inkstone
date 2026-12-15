@@ -99,7 +99,8 @@ describe('数据库初始化', () => {
     expect(tableColumns(sqlite, 'backup_runs')).toContain('plan')
     expect(tableColumns(sqlite, 'backup_tasks')).toEqual([
       'id', 'run_id', 'user_id', 'target_id', 'target_name', 'target_type',
-      'slot', 'done_files', 'files', 'bytes', 'status', 'error', 'warning', 'created_at', 'finished_at', 'phase',
+      'slot', 'done_files', 'files', 'bytes', 'status', 'error', 'warning', 'created_at',
+      'finished_at', 'phase', 'attempts', 'updated_at',
     ])
   })
 

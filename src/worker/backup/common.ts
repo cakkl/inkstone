@@ -16,10 +16,13 @@ export function friendlyError(err: unknown): string {
   return message
 }
 
+/**
+ * 值得再试一次的失败。`423 Locked` 也算：服务端在上一笔写入未落盘时会锁住目标，隔一会儿再写通常就通了。
+ */
 export function isTransientBackupError(err: unknown): boolean {
   const message = err instanceof Error ? err.message : String(err)
   return (
-    /\bHTTP\s+(?:408|425|429|5\d\d)\b/i.test(message) ||
+    /\bHTTP\s+(?:408|423|425|429|5\d\d)\b/i.test(message) ||
     /aborted|timeout|fetch failed|network|enotfound|getaddrinfo|internal error; reference/i.test(message)
   )
 }

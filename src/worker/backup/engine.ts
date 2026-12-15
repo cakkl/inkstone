@@ -74,7 +74,8 @@ function safeParse(raw: string): S3Config & WebdavConfig {
  */
 const BACKUP_LEASE_TTL_MS = 2 * 60_000
 const BACKUP_LEASE_RENEW_MS = 30_000
-const TEST_TIMEOUT_MS = 20_000
+/** 测试连接的总预算：WebDAV 测试 5 次串行请求，Koofr 每个 ~5.3 s ⇒ ~26.5 s；20 s 会把「慢」误报成「连不上」。 */
+const TEST_TIMEOUT_MS = 60_000
 
 export interface RunOptions {
   trigger: 'manual' | 'cron'

@@ -143,7 +143,7 @@ export async function deliverBackupStep(
     target.type === 's3'
       ? s3PutBatch(config, secret, plan.stamp, plan.runDir, batch, signal)
       : webdavPutBatch(config, secret, plan.runDir, batch, signal, { skipMkdir: step > 0 })
-  ))
+  ), signal)
 
   return {
     files: result.files,
@@ -153,13 +153,47 @@ export async function deliverBackupStep(
 }
 
 /**
- * 网络抖动重试一次。只在明确的瞬时错误上重试——签名错、权限错重试也没用。
+ * 调用内重试一次。失败后必须等一会儿：Koofr 在 524（125 s 读超时）之后仍锁着同一路径，
+ * 立刻重发必撞 423 Locked。连续失败由 runner 的单步重试（隔 60 s、跨调用）接手。
  */
-async function withRetry<T>(run: () => Promise<T>): Promise<T> {
-  try {
-    return await run()
-  } catch (error) {
-    if (!isTransientBackupError(error)) throw new Error(friendlyError(error))
-    return await run().catch((retryError: unknown) => { throw new Error(friendlyError(retryError)) })
+const UPLOAD_RETRY_DELAY_MS = 20_000
+const MAX_UPLOAD_ATTEMPTS = 2
+
+/** 可被中止提前唤醒的等待。 */
+function waitBeforeRetry(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted || ms <= 0) return Promise.resolve()
+  return new Promise((resolve) => {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const done = () => {
+      if (timer !== undefined) clearTimeout(timer)
+      signal.removeEventListener('abort', done)
+      resolve()
+    }
+    timer = setTimeout(done, ms)
+    signal.addEventListener('abort', done, { once: true })
+  })
+}
+
+async function withRetry<T>(run: () => Promise<T>, signal: AbortSignal): Promise<T> {
+  let lastError: unknown
+  for (let attempt = 1; attempt <= MAX_UPLOAD_ATTEMPTS; attempt++) {
+    try {
+      return await run()
+    } catch (error) {
+      lastError = error
+      // 签名错、权限错重试也没用；整轮预算已耗尽时重试只会再拿一个中止错误。
+      if (!isTransientBackupError(error) || signal.aborted || attempt === MAX_UPLOAD_ATTEMPTS) break
+      // 每次都写日志：落库的只有最后一次的错误，没有这几行看不出根因
+      // （例如 524 超时后重试撞上 423，只留 423 会让人以为是锁的问题）。
+      // 格式串必须是字面量（告警 Semgrep unsafe-formatstring）：动态内容一律作为附加参数传。
+      console.warn(
+        '[inkstone] Backup upload failed, retrying:',
+        `attempt ${attempt}/${MAX_UPLOAD_ATTEMPTS}`,
+        `after ${UPLOAD_RETRY_DELAY_MS}ms`,
+        friendlyError(error),
+      )
+      await waitBeforeRetry(UPLOAD_RETRY_DELAY_MS, signal)
+    }
   }
+  throw new Error(friendlyError(lastError))
 }

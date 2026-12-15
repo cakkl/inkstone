@@ -214,7 +214,9 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
     warning TEXT,
     created_at INTEGER NOT NULL,
     finished_at INTEGER,
-    phase TEXT NOT NULL DEFAULT 'upload'
+    phase TEXT NOT NULL DEFAULT 'upload',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER
   )`,
   `CREATE INDEX IF NOT EXISTS idx_backup_tasks_run ON backup_tasks(run_id, slot)`,
   `CREATE INDEX IF NOT EXISTS idx_backup_tasks_user ON backup_tasks(user_id, created_at)`,
@@ -773,6 +775,17 @@ const SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
     statements: [`ALTER TABLE backup_tasks ADD COLUMN phase TEXT NOT NULL DEFAULT 'upload'`],
     skipIfColumnExists: { table: 'backup_tasks', column: 'phase' },
   },
+  {
+    // 单步失败不再作废整轮：记这一步连续失败几次（成功后清零），`updated_at` 用于判定
+    // 「还在重试的任务」而非「卡死的遗留」。
+    // 版本号跳过 28：预览库被一次未合并实验占了 28，撞号会被 `applied.has(version)` 跳过。
+    version: 29,
+    statements: [
+      `ALTER TABLE backup_tasks ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0`,
+      `ALTER TABLE backup_tasks ADD COLUMN updated_at INTEGER`,
+    ],
+    skipIfColumnExists: { table: 'backup_tasks', column: 'attempts' },
+  },
 ]
 
 const FTS_STATEMENT = `CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
@@ -808,7 +821,8 @@ const REQUIRED_COLUMNS: Readonly<Record<string, readonly string[]>> = {
   backup_targets: ['id', 'user_id', 'type', 'name', 'enabled', 'config', 'secret', 'last_run_at', 'last_status', 'last_error', 'created_at', 'updated_at'],
   backup_archives: ['user_id', 'target_id', 'destination', 'archive_path', 'archive_files', 'created_at'],
   backup_tasks: ['id', 'run_id', 'user_id', 'target_id', 'target_name', 'target_type', 'slot',
-    'done_files', 'files', 'bytes', 'status', 'error', 'warning', 'created_at', 'finished_at', 'phase'],
+    'done_files', 'files', 'bytes', 'status', 'error', 'warning', 'created_at', 'finished_at', 'phase',
+    'attempts', 'updated_at'],
   backup_runs: ['id', 'user_id', 'trigger', 'status', 'started_at', 'finished_at', 'note_count', 'file_count', 'bytes', 'detail', 'plan'],
   shares: ['slug', 'note_id', 'user_id', 'password_hash', 'expires_at', 'views', 'created_at', 'include_summary'],
   share_asset_sessions: ['id', 'slug', 'password_hash', 'expires_at', 'created_at'],

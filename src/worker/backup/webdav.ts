@@ -232,28 +232,65 @@ async function webdavPutBytes(
   contentType: string,
   signal?: AbortSignal,
 ): Promise<void> {
-  const response = await webdavFetch(childUrl(base, path), {
-    method: 'PUT',
-    headers: {
-      Authorization: auth,
-      'Content-Type': contentType,
-      Overwrite: 'T',
-      'User-Agent': BACKUP_USER_AGENT,
-    },
-    body: bytes as unknown as BodyInit,
-    signal,
-  }, base.origin, false)
-  await finishPut(response, path)
+  const started = Date.now()
+  let response: Response
+  try {
+    response = await webdavFetch(childUrl(base, path), {
+      method: 'PUT',
+      headers: {
+        Authorization: auth,
+        'Content-Type': contentType,
+        Overwrite: 'T',
+        'User-Agent': BACKUP_USER_AGENT,
+      },
+      body: bytes as unknown as BodyInit,
+      signal,
+    }, base.origin, false)
+  } catch (error) {
+    // 抛错时拿不到响应，耗时与原始错误是唯二的线索。
+    console.warn(
+      `[inkstone] WebDAV PUT error · ${path} · ${bytes.byteLength}B · ${Date.now() - started}ms · ${error instanceof Error ? `${error.name}: ${error.message}` : String(error)}`,
+    )
+    throw error
+  }
+  await finishPut(response, path, bytes.byteLength, Date.now() - started)
 }
 
-async function finishPut(response: Response, path: string): Promise<void> {
-  await response.body?.cancel().catch(() => {})
-  if (response.ok) return
+/** 报错里带上的服务端原文长度上限。 */
+const PUT_ERROR_DETAIL_LIMIT = 256
+
+/** 取响应体里的服务端原文（如 Koofr 的 423 `Locked`）；读不到就退回状态行文本。 */
+async function readErrorDetail(response: Response): Promise<string> {
+  let text = ''
+  try {
+    const bytes = await readResponseBytesWithinLimit(response, PUT_ERROR_DETAIL_LIMIT)
+    text = new TextDecoder().decode(bytes).replace(/\s+/g, ' ').trim()
+  } catch {
+    await response.body?.cancel().catch(() => {})
+  }
+  return (text || response.statusText.trim()).slice(0, PUT_ERROR_DETAIL_LIMIT)
+}
+
+async function finishPut(
+  response: Response,
+  path: string,
+  byteLength: number,
+  elapsedMs: number,
+): Promise<void> {
+  if (response.ok) {
+    await response.body?.cancel().catch(() => {})
+    console.log(`[inkstone] WebDAV PUT ok · ${path} · ${byteLength}B · ${elapsedMs}ms`)
+    return
+  }
+  const detail = await readErrorDetail(response)
+  console.warn(
+    `[inkstone] WebDAV PUT failed · ${path} · ${byteLength}B · ${elapsedMs}ms · HTTP ${response.status} · ${detail}`,
+  )
   if (response.status === 401) throw new Error("Incorrect username or password")
   if (response.status === 403) throw new Error('Write access is missing')
   if (response.status === 404) throw new Error(`Path not found: ${path}`)
   if (response.status === 507) throw new Error('The server is out of storage')
-  throw new Error(`Upload ${path} failed: HTTP ${response.status}`)
+  throw new Error(`Upload ${path} failed: HTTP ${response.status}${detail ? ` · ${detail}` : ''}`)
 }
 
 /** 一批待上传的字节。续跑时由调用方重放计划得到，不再依赖快照闭包。 */

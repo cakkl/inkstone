@@ -108,6 +108,7 @@ export const ZH_CN_MESSAGES = {
     "backup.service.path_not_found": "路径不存在：{path}",
     "backup.service.read_failed": "写入成功但读取失败：{details}",
     "backup.service.upload_failed": "上传 {path} 失败：HTTP {status}",
+    "backup.service.upload_failed_with_detail": "上传 {path} 失败：HTTP {status}：{detail}",
     "backup.service.write_test_failed": "写入测试失败：HTTP {status}",
     "api.no_network_connection": "网络连接不可用",
     "api.invalid_server_response": "服务器返回了无效响应",

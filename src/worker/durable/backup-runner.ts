@@ -44,9 +44,9 @@ export class BackupRunner implements DurableObject {
     // 配置里不写 durableObject 绑定，DO 内的 env 不带入口注入的命名空间，需再包一次。
     const env = withDurableExports(this.env, this.state)
 
-    let more: boolean
+    let outcome: { more: boolean; delayMs: number }
     try {
-      more = await runBackupChunk(env, runId)
+      outcome = await runBackupChunk(env, runId)
     } catch (error) {
       // 单批的异常在 runBackupChunk 内部已落到任务行上；能走到这里说明是基础设施级错误。
       // 重试几次仍失败就放弃，剩下的由定时任务的陈旧清理标记为失败。
@@ -61,11 +61,12 @@ export class BackupRunner implements DurableObject {
       return
     }
 
-    if (!more) {
+    if (!outcome.more) {
       await this.state.storage.deleteAll()
       return
     }
     await this.state.storage.delete('failures')
-    await this.state.storage.setAlarm(Date.now() + NEXT_BATCH_DELAY_MS)
+    // 步骤失败时 chunk 会要一个更长的间隔（给目标服务释放锁），普通续跑用短间隔。
+    await this.state.storage.setAlarm(Date.now() + (outcome.delayMs || NEXT_BATCH_DELAY_MS))
   }
 }
