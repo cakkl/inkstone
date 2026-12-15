@@ -185,8 +185,11 @@ async function withRetry<T>(run: () => Promise<T>, signal: AbortSignal): Promise
       if (!isTransientBackupError(error) || signal.aborted || attempt === MAX_UPLOAD_ATTEMPTS) break
       // 每次都写日志：落库的只有最后一次的错误，没有这几行看不出根因
       // （例如 524 超时后重试撞上 423，只留 423 会让人以为是锁的问题）。
+      // 格式串必须是字面量（告警 Semgrep unsafe-formatstring）：动态内容一律作为附加参数传。
       console.warn(
-        `[inkstone] Backup upload failed (attempt ${attempt}/${MAX_UPLOAD_ATTEMPTS}), retrying in ${UPLOAD_RETRY_DELAY_MS}ms:`,
+        '[inkstone] Backup upload failed, retrying:',
+        `attempt ${attempt}/${MAX_UPLOAD_ATTEMPTS}`,
+        `after ${UPLOAD_RETRY_DELAY_MS}ms`,
         friendlyError(error),
       )
       await waitBeforeRetry(UPLOAD_RETRY_DELAY_MS, signal)

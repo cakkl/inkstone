@@ -156,8 +156,11 @@ export async function runBackupChunk(env: Env, runId: string): Promise<ChunkOutc
       isTransientBackupError(error) &&
       pending.attempts + 1 < MAX_STEP_ATTEMPTS
     ) {
+      // 格式串必须是字面量（告警 Semgrep unsafe-formatstring）：动态内容作为附加参数传。
       console.warn(
-        `[inkstone] Backup step ${pending.done_files} failed (attempt ${pending.attempts + 1}/${MAX_STEP_ATTEMPTS}), retrying later:`,
+        '[inkstone] Backup step failed, retrying later:',
+        `step ${pending.done_files}`,
+        `attempt ${pending.attempts + 1}/${MAX_STEP_ATTEMPTS}`,
         message,
       )
       await recordStepFailure(env, pending.id, message)
