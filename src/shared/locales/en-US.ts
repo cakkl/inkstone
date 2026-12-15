@@ -107,6 +107,7 @@ export const EN_US_MESSAGES = {
     "backup.service.path_not_found": "Path not found: {path}",
     "backup.service.read_failed": "Write succeeded but read failed: {details}",
     "backup.service.upload_failed": "Upload {path} failed: HTTP {status}",
+    "backup.service.upload_failed_with_detail": "Upload {path} failed: HTTP {status}: {detail}",
     "backup.service.write_test_failed": "Write test failed: HTTP {status}",
     "api.no_network_connection": "No network connection",
     "api.invalid_server_response": "The server returned an invalid response",

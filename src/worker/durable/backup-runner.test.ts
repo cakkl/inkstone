@@ -1,7 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const chunk = vi.hoisted(() => ({
-  run: vi.fn(async (_env: unknown, _runId: string): Promise<boolean> => true),
+  run: vi.fn(async (_env: unknown, _runId: string): Promise<{ more: boolean; delayMs: number }> => ({
+    more: true,
+    delayMs: 0,
+  })),
 }))
 
 vi.mock('../backup/runner', () => ({ runBackupChunk: chunk.run }))
@@ -25,7 +28,7 @@ function fakeState(initial: Record<string, unknown>) {
 
 beforeEach(() => {
   chunk.run.mockClear()
-  chunk.run.mockResolvedValue(true)
+  chunk.run.mockResolvedValue({ more: true, delayMs: 0 })
 })
 
 describe('BackupRunner alarm', () => {

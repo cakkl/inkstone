@@ -210,4 +210,42 @@ describe('WebDAV batch upload', () => {
       vi.unstubAllGlobals()
     }
   })
+
+  /** 服务端写在响应体里的原因（Koofr 的 423 是 `Locked`）必须带进报错。 */
+  it('keeps the reason the server wrote in the response body', async () => {
+    vi.stubGlobal('fetch', () => Promise.resolve(
+      new Response('Locked\n  by another upload', { status: 423 }),
+    ))
+    try {
+      await expect(webdavPutBatch(
+        { url: 'https://dav.example.org/root', username: 'tester', prefix: '' },
+        { password: 'test-password' },
+        'backups/stamp',
+        [{ path: 'part-002.tar', bytes: new Uint8Array(8), contentType: 'application/x-tar' }],
+        AbortSignal.timeout(1000),
+        { skipMkdir: true },
+      )).rejects.toThrow('Upload backups/stamp/part-002.tar failed: HTTP 423 · Locked by another upload')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  /** 响应体为空时退回状态行文本。 */
+  it('falls back to the status text when the response has no body', async () => {
+    vi.stubGlobal('fetch', () => Promise.resolve(
+      new Response(null, { status: 423, statusText: 'Locked' }),
+    ))
+    try {
+      await expect(webdavPutBatch(
+        { url: 'https://dav.example.org/root', username: 'tester', prefix: '' },
+        { password: 'test-password' },
+        'backups/stamp',
+        [{ path: 'part-002.tar', bytes: new Uint8Array(8), contentType: 'application/x-tar' }],
+        AbortSignal.timeout(1000),
+        { skipMkdir: true },
+      )).rejects.toThrow('Upload backups/stamp/part-002.tar failed: HTTP 423 · Locked')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
 })

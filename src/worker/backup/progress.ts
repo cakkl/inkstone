@@ -62,8 +62,8 @@ export interface BackupPlan {
 export const VOLUME_MAX_ENTRIES = 500
 
 /**
- * 每卷数据字节上限。tar 构造是 O(字节)：线上约 4 ms/MiB，再加渲染与 D1 就顶到
- * Free 的 10 ms 了。更大的单个文件走 `external`（原字节直传，不做 tar 拷贝）。
+ * 每卷数据字节上限。tar 构造是 O(字节)，线上约 4 ms/MiB；更大的单个文件走 `external`。
+ * 2 MiB 卷的 PUT 偶尔撞上 524（125 s 读超时），由 `runner.ts` 的单步重试处理。
  */
 export const VOLUME_MAX_BYTES = 2 * 1024 * 1024
 
@@ -237,10 +237,14 @@ export interface BackupTaskRow {
   finished_at: number | null
   /** `upload` 传文件，`cleanup` 删旧备份。两者都可能跨多次调用。 */
   phase: 'upload' | 'cleanup'
+  /** 当前这一步连续失败的次数，成功后清零。 */
+  attempts: number
+  /** 最后一次有进展的时刻，用于判定卡住的遗留任务。 */
+  updated_at: number | null
 }
 
 const TASK_COLUMNS = `id, run_id, user_id, target_id, target_name, target_type, slot,
-  done_files, files, bytes, status, error, warning, created_at, finished_at, phase`
+  done_files, files, bytes, status, error, warning, created_at, finished_at, phase, attempts, updated_at`
 
 /** 一轮备份为每个目标各建一个任务行，记录「传到第几个」与最终结果。 */
 export async function createRunTasks(
@@ -255,8 +259,8 @@ export async function createRunTasks(
   const now = Date.now()
   await env.DB.batch(input.targets.map((target, slot) => env.DB.prepare(
     `INSERT INTO backup_tasks (id, run_id, user_id, target_id, target_name, target_type, slot,
-       done_files, files, bytes, status, error, warning, created_at)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 0, 0, 'running', NULL, NULL, ?8)`,
+       done_files, files, bytes, status, error, warning, created_at, updated_at)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 0, 0, 'running', NULL, NULL, ?8, ?8)`,
   ).bind(newId(), input.runId, input.userId, target.id, target.name, target.type, slot, now)))
 }
 
@@ -278,9 +282,24 @@ export async function advanceBackupTask(
   taskId: string,
   progress: { doneFiles: number; files: number; bytes: number },
 ): Promise<void> {
+  // 一步成功：重试计数清零，上一次失败的记账也清掉。
   await env.DB.prepare(
-    `UPDATE backup_tasks SET done_files = ?2, files = ?3, bytes = ?4 WHERE id = ?1`,
-  ).bind(taskId, progress.doneFiles, progress.files, progress.bytes).run()
+    `UPDATE backup_tasks SET done_files = ?2, files = ?3, bytes = ?4,
+       attempts = 0, error = NULL, updated_at = ?5 WHERE id = ?1`,
+  ).bind(taskId, progress.doneFiles, progress.files, progress.bytes, Date.now()).run()
+}
+
+/** 一步失败但还要重试：留在 `running`，只记次数与原因。 */
+export async function recordStepFailure(env: Env, taskId: string, error: string): Promise<void> {
+  await env.DB.prepare(
+    `UPDATE backup_tasks SET attempts = attempts + 1, error = ?2, updated_at = ?3 WHERE id = ?1`,
+  ).bind(taskId, error, Date.now()).run()
+}
+
+/** 任务还在跑但没有进展（清理的中间批次）：只刷新活动时间，避开陈旧回收。 */
+export async function touchBackupTask(env: Env, taskId: string): Promise<void> {
+  await env.DB.prepare(`UPDATE backup_tasks SET updated_at = ?2 WHERE id = ?1`)
+    .bind(taskId, Date.now()).run()
 }
 
 export async function failBackupTask(env: Env, taskId: string, error: string): Promise<void> {
@@ -301,7 +320,8 @@ export async function listStaleBackupTasks(
 ): Promise<BackupTaskRow[]> {
   const { results } = await env.DB.prepare(
     `SELECT ${TASK_COLUMNS} FROM backup_tasks
-      WHERE status = 'running' AND created_at < ?1 ORDER BY created_at ASC LIMIT ?2`,
+      WHERE status = 'running' AND COALESCE(updated_at, created_at) < ?1
+      ORDER BY created_at ASC LIMIT ?2`,
   ).bind(olderThan, limit).all<BackupTaskRow>()
   return results
 }
