@@ -7,6 +7,7 @@ import type { Env } from '../env'
 import { consumeAttemptBudget, ThrottleError } from '../lib/throttle'
 import { parseApiKey, verifyMcpApiKey } from './api-keys'
 import { createInkstoneMcpServer, type McpAuthProps } from './server'
+import { withDurableExports } from '../lib/durable'
 import { isMcpEnabled, MCP_SUPPORTED_SCOPES } from './settings'
 
 const app = createApp()
@@ -26,23 +27,24 @@ export class InkstoneMcpApi extends WorkerEntrypoint<Env, McpAuthProps> {
   }
 
   private async handleRequest(request: Request): Promise<Response> {
-    const database = await initializeDatabase(this.env)
-    if (!await isMcpEnabled(this.env.DB)) {
+    const env = withDurableExports(this.env, this.ctx)
+    const database = await initializeDatabase(env)
+    if (!await isMcpEnabled(env.DB)) {
       return Response.json({ error: 'MCP is disabled in Inkstone settings' }, { status: 403 })
     }
     const auth = this.ctx.props
     if (!isAuthProps(auth)) return Response.json({ error: 'Invalid OAuth grant' }, { status: 401 })
-    const user = await this.env.DB.prepare(`SELECT role FROM users WHERE id = ?1`)
+    const user = await env.DB.prepare(`SELECT role FROM users WHERE id = ?1`)
       .bind(auth.userId)
       .first<{ role: string }>()
     if (!user) return Response.json({ error: 'Inkstone account no longer exists' }, { status: 401 })
 
     const requestUrl = new URL(request.url)
-    const origin = canonicalOrigin(request, this.env.PUBLIC_URL)
+    const origin = canonicalOrigin(request, env.PUBLIC_URL)
     const canonicalHost = new URL(origin).hostname
     const handler = createMcpHandler(
       () => createInkstoneMcpServer({
-        env: this.env,
+        env,
         auth: { ...auth, role: user.role === 'owner' ? 'owner' : 'member' },
         origin,
         ftsEnabled: database.ftsEnabled,
@@ -67,7 +69,7 @@ export class InkstoneMcpApi extends WorkerEntrypoint<Env, McpAuthProps> {
         ])],
       },
     )
-    return handler(request, this.env, this.ctx)
+    return handler(request, env, this.ctx)
   }
 }
 

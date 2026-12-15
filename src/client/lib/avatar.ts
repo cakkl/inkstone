@@ -1,5 +1,5 @@
-import { createAvatar } from '@dicebear/core'
-import * as micah from '@dicebear/micah'
+import { Avatar, Style } from '@dicebear/core'
+import micahDefinition from '@dicebear/styles/micah.json'
 import {
   AVATAR_SOURCE_FILE_MAX_BYTES,
   AVATAR_STORED_MAX_BYTES,
@@ -14,6 +14,9 @@ const BACKGROUND_COLORS = ['f87171', 'fb923c', '09acf4', 'fb923c', 'f472b6', 'a7
 const BASE_COLORS = ['f7e1c3', 'f9c9b6', 'f2d6cb', 'f8ce8e', 'eac393']
 const avatarCache = new Map<string, string>()
 const AVATAR_CACHE_LIMIT = 160
+
+// 风格定义只解析一次：`Style` 会做 schema 校验，每个头像都建一次纯属浪费。
+const micahStyle = new Style(micahDefinition)
 
 export type AvatarUploadErrorCode =
   | 'unsupported'
@@ -41,7 +44,7 @@ export function createAvatarDataUri(seed: string): string {
   const cached = avatarCache.get(normalizedSeed)
   if (cached) return cached
 
-  const uri = createAvatar(micah, {
+  const uri = new Avatar(micahStyle, {
     seed: normalizedSeed,
     baseColor: BASE_COLORS,
     backgroundColor: [avatarBackgroundColor(normalizedSeed)],

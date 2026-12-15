@@ -1,5 +1,6 @@
 import { fileURLToPath } from 'node:url'
-import type { Plugin, UserConfigFnPromise } from 'vite'
+import { defineConfig, type Plugin } from 'vite'
+import { cloudflare } from '@cloudflare/vite-plugin'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 import { inkstonePwa } from './pwa.config.ts'
@@ -83,24 +84,15 @@ const getVendorChunkName = (id: string) => {
   return null
 }
 
-const config: UserConfigFnPromise = async ({ mode, command }) => ({
+export default defineConfig(({ mode }) => ({
   plugins: [
     react(),
     katexWoff2Only(),
     preloadAppShell(),
     tailwindcss(),
     inkstonePwa(),
-    ...(mode === 'demo'
-      ? []
-      : [
-          (await import('@cloudflare/vite-plugin')).cloudflare({
-            configPath: mode === 'kv' ? './wrangler.kv.toml' : undefined,
-            persistState: !ephemeralDevState,
-            ...(command === 'serve' && mode !== 'ai'
-              ? { config: (worker) => { delete worker.ai } }
-              : {}),
-          }),
-        ]),
+    // demo 是纯静态浏览器版本，不跑 Worker；其余模式都走 Cloudflare 插件。
+    ...(mode === 'demo' ? [] : [cloudflare({ persistState: !ephemeralDevState })]),
   ],
 
   resolve: {
@@ -125,12 +117,17 @@ const config: UserConfigFnPromise = async ({ mode, command }) => ({
     port: 7713,
   },
 
+  // 线上异常栈指回 src/ 的原始文件与行号：`cf deploy` 会上传 Build Output 里的 .map。
+  environments: {
+    ssr: { build: { sourcemap: true } },
+  },
+
   build: {
     ...(mode === 'demo' ? { outDir: 'dist/demo' } : {}),
     target: 'esnext',
     sourcemap: false,
     chunkSizeWarningLimit: 250,
-    cssMinify: 'lightningcss',
+    cssMinify: 'lightningcss' as const,
     rolldownOptions: {
       checks: {
         pluginTimings: false,
@@ -141,18 +138,18 @@ const config: UserConfigFnPromise = async ({ mode, command }) => ({
           groups: [
             {
               name: 'vendor-react',
-              test: (id) => isReactModule(id),
+              test: (id: string) => isReactModule(id),
               priority: 40,
             },
             {
               name: 'initial',
               test: /[\\/]src[\\/]client[\\/]/,
-              tags: ['$initial'],
+              tags: ['$initial'] as '$initial'[],
               priority: 35,
             },
             {
               name: 'vendor-katex',
-              test: (id) => (id === 'katex' || normalizeModuleId(id).includes('/katex/')) && !id.includes('.css'),
+              test: (id: string) => (id === 'katex' || normalizeModuleId(id).includes('/katex/')) && !id.includes('.css'),
               priority: 30,
             },
             {
@@ -169,6 +166,4 @@ const config: UserConfigFnPromise = async ({ mode, command }) => ({
       },
     },
   },
-})
-
-export default config
+}))
