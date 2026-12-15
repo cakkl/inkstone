@@ -4,28 +4,30 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { readTar, buildTar } from '@shared/tar'
+import { renderPlannedNotes } from '../src/worker/backup/snapshot'
 import { SCHEMA_STATEMENTS } from '../src/worker/db/schema'
 import { buildSnapshot } from '../src/worker/backup/snapshot'
 import { backupRunDir } from '../src/worker/backup/archive'
-import { webdavDeliverFiles } from '../src/worker/backup/webdav'
+import { webdavPutBatch } from '../src/worker/backup/webdav'
 import { restoreMarkdownBackupFolder } from '../src/client/lib/backup-import'
+import { unpackBackupFiles } from '../src/client/lib/tar-unpack'
+import { buildBackupPlan, planStepCount, planVolumes } from '../src/worker/backup/progress'
 import type { Env } from '../src/worker/env'
 
 /**
- * E1a 的两条硬要求：
- * 1. 备份产出「run 目录 + 散文件」，每个文件一次 PUT，`COMPLETE` 最后上传；
- * 2. 该目录能被现有的「选择备份文件夹」还原流程直接识别，不需要改导入代码。
+ * 备份产物的两条硬要求：
+ * 1. 每卷是一份**独立可解压**的 tar，`COMPLETE` 单独最后上传；
+ * 2. 解包后能被现有的「选择备份文件夹」还原流程直接识别。
+ *
+ * 为什么是 tar 而不是散文件：公网 WebDAV 上单请求时延是主要成本，
+ * 205 个文件各一次 PUT 会让一次备份拖到十几分钟；打成一卷只要一次。
  */
-
-class FixedLengthStream extends TransformStream<Uint8Array, Uint8Array> {
-  constructor(readonly expectedLength: number) {
-    super()
-  }
-}
 
 function harness(notes: number): Env {
   const sqlite = new DatabaseSync(':memory:')
   sqlite.exec(SCHEMA_STATEMENTS.join(';'))
+  // 摘要表由迁移创建，快照构建会读它；按迁移 15/20 的最终结构补上。
   sqlite.exec(`CREATE TABLE IF NOT EXISTS note_summaries (
     note_id TEXT PRIMARY KEY, user_id TEXT NOT NULL, summary_text TEXT NOT NULL,
     summary_origin TEXT NOT NULL, summary_language TEXT NOT NULL, source_hash TEXT NOT NULL,
@@ -66,7 +68,7 @@ let dir: string
 
 beforeEach(() => {
   vi.stubGlobal('crypto', webcrypto)
-  vi.stubGlobal('FixedLengthStream', FixedLengthStream)
+  vi.stubGlobal('FixedLengthStream', class extends TransformStream<Uint8Array, Uint8Array> {})
   dir = mkdtempSync(join(tmpdir(), 'inkstone-run-'))
 })
 
@@ -76,89 +78,108 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true })
 })
 
-describe('per-file backup delivery', () => {
-  it('uploads every file of the run in order, with COMPLETE last', async () => {
+describe('volume plan', () => {
+  it('packs every note into a single volume and keeps control files separate', async () => {
     const snapshot = await buildSnapshot(harness(3), 'u1')
-    const put: Array<{ path: string; body: string; type: string }> = []
-    const mkcol: string[] = []
+    const plan = await buildBackupPlan(snapshot)
+
+    // 3 篇笔记 + README + manifest + COMPLETE，但只有笔记进卷
+    expect(plan.volumes).toHaveLength(1)
+    expect(plan.volumes[0]!.indexes).toHaveLength(3)
+    // 1 卷 + 1 步控制文件
+    expect(planStepCount(plan)).toBe(2)
+    // 控制文件必须内联，否则最后一步没有字节可传
+    const inline = plan.files.filter((file) => file.inline !== undefined).map((file) => file.path)
+    expect(inline).toContain('manifest.json')
+    expect(inline).toContain('COMPLETE')
+  })
+
+  /**
+   * 大附件不能进卷：tar 构造是 O(字节)，线上约 4 ms/MiB，25 MiB 的附件
+   * 会让这一步的 CPU 远超 Free 的 10 ms。它们单独一步原字节直传，
+   * 路径与卷内条目相同，还原端无需区分。
+   */
+  it('keeps oversized attachments out of the volumes', () => {
+    const big = { path: 'attachments/big.bin', byteLength: 3 * 1024 * 1024 }
+    const small = { path: 'attachments/small.bin', byteLength: 1024 }
+    const files = [
+      { path: 'notes/a.md', kind: 'note' as const, byteLength: 10, sha256: 'a', contentType: 'text/markdown' },
+      { path: big.path, kind: 'attachment' as const, byteLength: big.byteLength, sha256: 'b', contentType: 'application/octet-stream', attachmentId: 'att1', external: true },
+      { path: small.path, kind: 'attachment' as const, byteLength: small.byteLength, sha256: 'c', contentType: 'application/octet-stream', attachmentId: 'att2', external: false },
+    ]
+    const volumes = planVolumes(files)
+    const packed = volumes.flatMap((volume) => volume.indexes.map((index) => files[index]!.path))
+
+    expect(packed).toEqual(['notes/a.md', 'attachments/small.bin'])
+    expect(packed).not.toContain(big.path)
+    // 1 卷 + 1 个大文件 + 1 步控制文件
+    expect(planStepCount({ volumes, externals: [1] } as never)).toBe(3)
+    // 旧版落盘的计划没有 externals 字段，必须仍能算步数
+    expect(planStepCount({ volumes } as never)).toBe(2)
+  })
+})
+
+describe('uploading a volume', () => {
+  it('sends one PUT per volume and COMPLETE separately', async () => {
+    const put: Array<{ path: string; type: string }> = []
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = new URL(String(input))
-      const path = decodeURIComponent(url.pathname)
-      if (init?.method === 'MKCOL') {
-        mkcol.push(path)
-        return new Response(null, { status: 201 })
-      }
+      const path = decodeURIComponent(new URL(String(input)).pathname)
+      if (init?.method === 'MKCOL') return new Response(null, { status: 201 })
       if (init?.method === 'PUT') {
-        const body = new Uint8Array(await new Response(init.body as BodyInit).arrayBuffer())
-        put.push({ path, body: new TextDecoder().decode(body), type: String((init.headers as Record<string, string>)['Content-Type']) })
+        put.push({ path, type: String((init.headers as Record<string, string>)['Content-Type']) })
         return new Response(null, { status: 201 })
       }
       return new Response(null, { status: 405 })
     }))
 
-    const runDir = backupRunDir(snapshot)
-    const result = await webdavDeliverFiles(
+    // 一卷 tar 一次 PUT：内容类型必须是 application/x-tar
+    await webdavPutBatch(
       { url: 'https://dav.example.com/', username: 'u', prefix: '' } as never,
       { password: 'p' },
-      snapshot,
-      runDir,
+      'backups/stamp',
+      [{ path: 'part-001.tar', bytes: new Uint8Array(1024), contentType: 'application/x-tar' }],
     )
 
-    expect(result.files).toBe(6) // 3 篇笔记 + README + manifest + COMPLETE
-    expect(put.map((entry) => entry.path.slice(1))).toEqual([
-      `backups/${snapshot.stamp}/notes/笔记 0--00000000.md`,
-      `backups/${snapshot.stamp}/notes/笔记 1--00000001.md`,
-      `backups/${snapshot.stamp}/notes/笔记 2--00000002.md`,
-      `backups/${snapshot.stamp}/README.txt`,
-      `backups/${snapshot.stamp}/manifest.json`,
-      `backups/${snapshot.stamp}/COMPLETE`,
-    ])
-    expect(put.at(-1)!.path.endsWith('/COMPLETE')).toBe(true)
-    expect(put.find((entry) => entry.path.endsWith('manifest.json'))!.type).toContain('application/json')
-    // 目录逐级创建，且每个只建一次。
-    expect(mkcol).toEqual([
-      '/backups',
-      `/backups/${snapshot.stamp}`,
-      `/backups/${snapshot.stamp}/notes`,
-    ])
-    expect(put.find((entry) => entry.path.endsWith('.md'))!.body).toContain('笔记 0')
-  })
-
-  it('refuses a run that would exceed the per-invocation subrequest budget', async () => {
-    const snapshot = await buildSnapshot(harness(60), 'u1')
-    vi.stubGlobal('fetch', vi.fn(async () => new Response(null, { status: 201 })))
-    await expect(
-      webdavDeliverFiles({ url: 'https://dav.example.com/', username: 'u', prefix: '' } as never, { password: 'p' }, snapshot, backupRunDir(snapshot)),
-    ).rejects.toThrow(/Workers Free plan/)
+    expect(put).toHaveLength(1)
+    expect(put[0]!.path).toContain('/backups/stamp/part-001.tar')
+    expect(put[0]!.type).toBe('application/x-tar')
   })
 })
 
-describe('the run directory restores with the existing folder flow', () => {
-  it('is recognized by the manifest lookup without any import changes', async () => {
-    const snapshot = await buildSnapshot(harness(3), 'u1')
-    // 按 delivery 的实际布局落盘。
-    for (const file of [...snapshot.payloadFiles, snapshot.manifestFile, snapshot.completeFile]) {
-      const target = join(dir, 'backups', snapshot.stamp, file.path)
+describe('the tar volume restores with the existing folder flow', () => {
+  it('unpacks, then the manifest lookup picks it up without import changes', async () => {
+    const env = harness(3)
+    const snapshot = await buildSnapshot(env, 'u1')
+    const plan = await buildBackupPlan(snapshot)
+
+    // 卷内字节必须是真实渲染结果，否则还原时的 size/sha256 校验会不通过。
+    const volume = plan.volumes[0]!
+    const slice = volume.indexes.map((index) => plan.files[index]!)
+    const rendered = await renderPlannedNotes(env, 'u1', slice, new Map())
+    const bytes = buildTarFixture(slice.map((file) => ({
+      path: file.path,
+      data: rendered.get(file.path)!,
+    })))
+    writeFileSync(join(dir, volume.path), Buffer.from(bytes))
+
+    for (const file of plan.files) {
+      if (file.inline === undefined) continue
+      const target = join(dir, file.path)
       mkdirSync(dirname(target), { recursive: true })
-      const chunks: Uint8Array[] = []
-      const reader = (await file.open()).getReader()
-      for (;;) {
-        const { done, value } = await reader.read()
-        if (done) break
-        chunks.push(value)
-      }
-      writeFileSync(target, Buffer.concat(chunks))
+      writeFileSync(target, Buffer.from(file.inline, 'base64'))
     }
 
-    const files = [...snapshot.payloadFiles, snapshot.manifestFile, snapshot.completeFile].map((file) => {
-      const rel = `backups/${snapshot.stamp}/${file.path}`
-      const blob = new File([readFileSync(join(dir, rel))], file.path.split('/').at(-1)!)
-      Object.defineProperty(blob, 'webkitRelativePath', { value: rel })
-      return blob
-    })
+    // 用户选的是「整个备份文件夹」
+    const picked = [
+      ...plan.volumes.map((item) => new File([readFileSync(join(dir, item.path))], item.path)),
+      ...plan.files
+        .filter((file) => file.inline !== undefined)
+        .map((file) => new File([readFileSync(join(dir, file.path))], file.path.split('/').at(-1)!)),
+    ]
 
+    const unpacked = await unpackBackupFiles(picked)
     const sent: Array<{ paths: string[] }> = []
-    const result = await restoreMarkdownBackupFolder(files, async (batch, _manifest, paths) => {
+    const result = await restoreMarkdownBackupFolder(unpacked, async (batch, _manifest, paths) => {
       sent.push({ paths: [...paths] })
       return {
         createdNotes: batch.length,
@@ -174,5 +195,28 @@ describe('the run directory restores with the existing folder flow', () => {
     expect(sent.flatMap((entry) => entry.paths)).toHaveLength(3)
     expect(result.createdNotes).toBe(3)
     expect(result.warnings).toEqual([])
+  })
+})
+
+/** 用被测实现构造卷，避免测试自己写一份 tar。 */
+function buildTarFixture(entries: readonly { path: string; data: Uint8Array }[]): Uint8Array {
+  return buildTar(entries, 1_765_800_000)
+}
+
+describe('tar volume shape', () => {
+  it('contains the note paths the manifest declares', async () => {
+    const env = harness(3)
+    const snapshot = await buildSnapshot(env, 'u1')
+    const plan = await buildBackupPlan(snapshot)
+    const slice = plan.volumes[0]!.indexes.map((index) => plan.files[index]!)
+    const rendered = await renderPlannedNotes(env, 'u1', slice, new Map())
+
+    const bytes = buildTarFixture(slice.map((file) => ({
+      path: file.path,
+      data: rendered.get(file.path)!,
+    })))
+    const entries = readTar(bytes)
+
+    expect(entries.map((entry) => entry.path)).toEqual(slice.map((file) => file.path))
   })
 })

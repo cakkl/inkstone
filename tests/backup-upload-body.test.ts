@@ -134,4 +134,80 @@ describe('WebDAV batch upload', () => {
       vi.unstubAllGlobals()
     }
   })
+
+  /** 模拟真实 WebDAV：MKCOL 不建父目录，父目录缺失时回 409。 */
+  function mockTree(initial: string[]) {
+    const calls: { method: string; url: string }[] = []
+    const dirs = new Set(initial)
+    vi.stubGlobal('fetch', (url: string, init: RequestInit) => {
+      const method = String(init.method)
+      calls.push({ method, url: String(url) })
+      if (method === 'MKCOL') {
+        const path = new URL(String(url)).pathname.replace(/^\/root\//, '')
+        const parent = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : ''
+        if (parent && !dirs.has(parent)) {
+          return Promise.resolve(new Response(null, { status: 409 }))
+        }
+        dirs.add(path)
+        return Promise.resolve(new Response(null, { status: 201 }))
+      }
+      return Promise.resolve(new Response(null, { status: 200 }))
+    })
+    return calls
+  }
+
+  it('creates only the deepest folder when its parent already exists', async () => {
+    const calls = mockTree(['backups', 'backups/stamp'])
+    try {
+      await webdavPutBatch(
+        { url: 'https://dav.example.org/root', username: 'tester', prefix: '' },
+        { password: 'test-password' },
+        'backups/stamp',
+        [{ path: 'notes/a.md', bytes: new TextEncoder().encode('x'), contentType: 'text/plain' }],
+        AbortSignal.timeout(1000),
+      )
+      const mkcols = calls.filter((call) => call.method === 'MKCOL').map((call) => call.url)
+      expect(mkcols).toHaveLength(1)
+      expect(mkcols[0]).toContain('/root/backups/stamp/notes')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('creates every missing level when the server reports a missing parent', async () => {
+    const calls = mockTree([])
+    try {
+      await webdavPutBatch(
+        { url: 'https://dav.example.org/root', username: 'tester', prefix: '' },
+        { password: 'test-password' },
+        'backups/stamp',
+        [{ path: 'notes/a.md', bytes: new TextEncoder().encode('x'), contentType: 'text/plain' }],
+        AbortSignal.timeout(1000),
+      )
+      const mkcols = calls.filter((call) => call.method === 'MKCOL').map((call) => call.url)
+      // 第一次最深目录 409 → 再逐级补建 backups、backups/stamp、backups/stamp/notes
+      expect(mkcols).toHaveLength(4)
+      expect(mkcols.at(-1)).toContain('/root/backups/stamp/notes')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('skips folder creation when the run folder is known to exist', async () => {
+    const calls = mockTree(['backups', 'backups/stamp', 'backups/stamp/notes'])
+    try {
+      await webdavPutBatch(
+        { url: 'https://dav.example.org/root', username: 'tester', prefix: '' },
+        { password: 'test-password' },
+        'backups/stamp',
+        [{ path: 'notes/a.md', bytes: new TextEncoder().encode('x'), contentType: 'text/plain' }],
+        AbortSignal.timeout(1000),
+        { skipMkdir: true },
+      )
+      expect(calls.filter((call) => call.method === 'MKCOL')).toHaveLength(0)
+      expect(calls.filter((call) => call.method === 'PUT')).toHaveLength(1)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
 })

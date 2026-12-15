@@ -1,13 +1,6 @@
 import type { TestConnectionResult, WebdavConfig } from '@shared/types'
-import type { Snapshot } from './snapshot'
-import { backupSnapshotFiles } from './archive'
-import {
-  assertDeliveryFits,
-  BACKUP_USER_AGENT,
-  friendlyError,
-  readResponseBytesWithinLimit,
-  type DeliverResult,
-} from './common'
+import { BACKUP_USER_AGENT, friendlyError, readResponseBytesWithinLimit } from './common'
+import { forEachConcurrent } from './concurrency'
 import { normalizeBackupPrefix, parseBackupEndpoint } from './validation'
 
 export interface WebdavSecret {
@@ -84,6 +77,29 @@ async function webdavFetch(
   throw new Error('Too many WebDAV redirects')
 }
 
+/** MKCOL 一个路径。返回状态码；405 = 已存在（视为成功），409 = 父目录缺失。 */
+async function mkcol(
+  base: URL,
+  auth: string,
+  path: string,
+  signal?: AbortSignal,
+): Promise<number> {
+  const res = await webdavFetch(childUrl(base, path), {
+    method: 'MKCOL',
+    headers: { Authorization: auth, 'User-Agent': BACKUP_USER_AGENT },
+    signal,
+  }, base.origin)
+  await res.body?.cancel().catch(() => {})
+  if (res.ok || res.status === 405 || res.status === 409) return res.status
+  if (res.status === 401) throw new Error("Incorrect username or password")
+  if (res.status === 403) throw new Error('Permission to create folders is missing')
+  if (res.status === 507) throw new Error('The server is out of storage')
+  throw new Error(`Creating folder ${path} failed: HTTP ${res.status}`)
+}
+
+/** 确保目录存在。MKCOL 不建父目录（缺失时回 409），所以先只建最深一层：
+ * 备份根已存在时只需 1 次请求，只有首次备份才逐级补齐。
+ */
 async function ensureDirs(
   base: URL,
   auth: string,
@@ -93,24 +109,21 @@ async function ensureDirs(
 ): Promise<void> {
   for (const dir of dirs) {
     const parts = dir.split('/').filter(Boolean)
-    let path = ''
-    for (const part of parts) {
-      path = path ? `${path}/${part}` : part
-      if (created.has(path)) continue
-      const res = await webdavFetch(childUrl(base, path), {
-        method: 'MKCOL',
-        headers: { Authorization: auth, 'User-Agent': BACKUP_USER_AGENT },
-        signal,
-      }, base.origin)
-      await res.body?.cancel().catch(() => {})
-      if (!res.ok && res.status !== 405) {
-        if (res.status === 401) throw new Error("Incorrect username or password")
-        if (res.status === 403) throw new Error('Permission to create folders is missing')
-        if (res.status === 409) throw new Error(`Creating folder ${path} failed because the parent folder does not exist`)
-        if (res.status === 507) throw new Error('The server is out of storage')
-        throw new Error(`Creating folder ${path} failed: HTTP ${res.status}`)
-      }
+    const path = parts.join('/')
+    if (!path || created.has(path)) continue
+    if ((await mkcol(base, auth, path, signal)) !== 409) {
       created.add(path)
+      continue
+    }
+    // 409：父目录确实缺失，从浅到深逐级补建
+    let prefix = ''
+    for (const part of parts) {
+      prefix = prefix ? `${prefix}/${part}` : part
+      if (created.has(prefix)) continue
+      if ((await mkcol(base, auth, prefix, signal)) === 409) {
+        throw new Error(`Creating folder ${prefix} failed because the parent folder does not exist`)
+      }
+      created.add(prefix)
     }
   }
 }
@@ -207,61 +220,6 @@ export async function webdavTest(
   }
 }
 
-export async function webdavDeliverFiles(
-  config: WebdavConfig,
-  secret: WebdavSecret,
-  snapshot: Snapshot,
-  runDir: string,
-  signal?: AbortSignal,
-): Promise<DeliverResult> {
-  const base = baseUrl(config)
-  const auth = authHeader(config, secret)
-  const prefix = normalizeBackupPrefix(config.prefix ?? '')
-  const files = backupSnapshotFiles(snapshot)
-  const targets = files.map((file) => ({
-    file,
-    path: [prefix, runDir, file.path].filter(Boolean).join('/'),
-  }))
-
-  // 一次调用里建目录 + 上传要挤进 50 个子请求，先按预算拒绝而不是半途而废。
-  const dirs = new Set(targets.map((entry) => entry.path.slice(0, entry.path.lastIndexOf('/'))))
-  assertDeliveryFits(targets.length + dirs.size + 1)
-
-  await ensureDirs(base, auth, [...dirs], new Set(), signal)
-
-  let bytes = 0
-  for (const { file, path } of targets) {
-    await webdavPutFile(base, auth, path, file, signal)
-    bytes += file.byteLength
-  }
-  return { files: targets.length, bytes }
-}
-
-async function webdavPutFile(
-  base: URL,
-  auth: string,
-  path: string,
-  file: Uploadable,
-  signal?: AbortSignal,
-): Promise<void> {
-  const stream = await file.open()
-  const fixed = new FixedLengthStream(file.byteLength)
-  const pump = stream.pipeTo(fixed.writable, { signal })
-  const upload = webdavFetch(childUrl(base, path), {
-    method: 'PUT',
-    headers: {
-      Authorization: auth,
-      'Content-Type': file.contentType,
-      Overwrite: 'T',
-      'User-Agent': BACKUP_USER_AGENT,
-    },
-    body: fixed.readable as unknown as BodyInit,
-    signal,
-  }, base.origin, false)
-  const [response] = await Promise.all([upload, pump])
-  await finishPut(response, path)
-}
-
 /**
  * 上传已取出的字节。直接传 Uint8Array 而不是包成流：
  * 流式 body 会让运行时丢掉 Content-Length，部分服务端直接回 411。
@@ -305,21 +263,14 @@ export interface BatchFile {
   contentType: string
 }
 
-/** 上传需要的最小信息：长度、类型、字节来源。整体与流式两条路径共用它。 */
-interface Uploadable {
-  byteLength: number
-  contentType: string
-  open: () => Promise<ReadableStream<Uint8Array>>
-}
+/** 批内并发 PUT 上限。 */
+const PUT_CONCURRENCY = 3
 
-/**
- * 上传一批文件，供跨调用续跑使用。
+/** 上传一批文件，供跨调用续跑使用。
  *
- * 调用方按 `planBatchSize` 切分以保证子请求不超预算。
- *
- * 每批都重建本批文件的父目录：目录只能按本批路径推断，而不同批次可能落在
- * 不同子目录（首批全是笔记、第二批才有附件），只靠首批建目录会让 `attachments/`
- * 缺失、后续 PUT 直接 409；`ensureDirs` 容忍已存在的 405，重复调用是幂等的。
+ * 批内并发：公网 WebDAV 的固定请求开销远大于带宽，串行 3 个控制文件就是 15 秒。
+ * `skipMkdir` 由调用方在同一个 run 的后续步骤里设为 true —— 目录在第一步就建好了，
+ * 重复 MKCOL 每次白等一轮往返。
  */
 export async function webdavPutBatch(
   config: WebdavConfig,
@@ -327,6 +278,7 @@ export async function webdavPutBatch(
   runDir: string,
   files: readonly BatchFile[],
   signal?: AbortSignal,
+  options: { skipMkdir?: boolean } = {},
 ): Promise<{ files: number; bytes: number }> {
   if (files.length === 0) return { files: 0, bytes: 0 }
 
@@ -335,16 +287,18 @@ export async function webdavPutBatch(
   const prefix = normalizeBackupPrefix(config.prefix ?? '')
   const fullPath = (path: string) => [prefix, runDir, path].filter(Boolean).join('/')
 
-  const dirs = new Set(
-    files.map((file) => fullPath(file.path).slice(0, fullPath(file.path).lastIndexOf('/'))),
-  )
-  await ensureDirs(base, auth, [...dirs], new Set(), signal)
+  if (!options.skipMkdir) {
+    const dirs = new Set(
+      files.map((file) => fullPath(file.path).slice(0, fullPath(file.path).lastIndexOf('/'))),
+    )
+    await ensureDirs(base, auth, [...dirs], new Set(), signal)
+  }
 
   let bytes = 0
-  for (const file of files) {
+  await forEachConcurrent(files, PUT_CONCURRENCY, async (file) => {
     await webdavPutBytes(base, auth, fullPath(file.path), file.bytes, file.contentType, signal)
     bytes += file.bytes.byteLength
-  }
+  })
   return { files: files.length, bytes }
 }
 

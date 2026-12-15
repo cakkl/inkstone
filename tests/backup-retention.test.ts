@@ -57,7 +57,23 @@ function seedRemote(dayCount: number, filesPerDir = 3) {
     dirs.push(runDir(day))
     files.push(...filesOf(day, filesPerDir))
   }
-  return makeRemote(files, dirs)
+  const remote = makeRemote(files, dirs)
+  // 登记成「成功备份」：未登记的目录会被当成失败残骸先删、不占 keep
+  // （见 pruneOldBackups 的孤儿判定），这里模拟正常历史。
+  recordSeededRuns(dayCount)
+  return remote
+}
+
+/** 把前 `dayCount` 天的目录都登记进 backup_archives。 */
+function recordSeededRuns(dayCount: number) {
+  const now = 1_760_000_000_000
+  const insert = sqlite.prepare(
+    `INSERT INTO backup_archives (user_id, target_id, destination, archive_path, archive_files, created_at)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+  )
+  for (let day = 1; day <= dayCount; day++) {
+    insert.run(target.user_id, target.id, 'dest', runDir(day), JSON.stringify(filesOf(day)), now + day)
+  }
 }
 
 /** 反复调用直到没有剩余，模拟 DO 闹钟一轮轮推进。 */
@@ -163,14 +179,43 @@ describe('pruning old backups', () => {
     expect(first.deleted).toBeGreaterThan(0)
   })
 
-  /** 从未登记过的目录也要被清理（历史盲区）。 */
-  it('cleans up directories that were never recorded locally', async () => {
+  /**
+   * 失败残骸：远端有目录、但从未登记进 backup_archives。
+   * 它们必须先删、且不占 keep 名额，否则会挤掉真正的历史备份。
+   */
+  it('deletes leftovers of failed runs without spending the keep window', async () => {
     const remote = seedRemote(3)
-    expect(archiveRows()).toEqual([])
+    // 两个比所有成功备份都新的残骸目录（只有零散文件，没有 COMPLETE）
+    for (const dir of [runDir(8), runDir(9)]) {
+      remote.dirs.add(dir)
+      remote.files.add(`${dir}/notes/half.md`)
+    }
 
     await pruneUntilDone(1, remote.layout)
 
+    // 最新的**成功**备份必须还在，残骸全部消失
+    expect(remote.dirs.has(runDir(3))).toBe(true)
+    expect(remote.dirs.has(runDir(8))).toBe(false)
+    expect(remote.dirs.has(runDir(9))).toBe(false)
     expect(remote.files.size).toBe(3)
+  })
+
+  /** 记账表为空时不能把远端所有目录当成残骸一次性删光。 */
+  it('treats nothing as a leftover when there is no history to compare against', async () => {
+    // 不调 seedRemote，手工造目录但不登记
+    const files: string[] = []
+    const dirs: string[] = []
+    for (let day = 1; day <= 6; day++) {
+      dirs.push(runDir(day))
+      files.push(...filesOf(day))
+    }
+    const remote = makeRemote(files, dirs)
+    expect(archiveRows()).toEqual([])
+
+    await pruneUntilDone(5, remote.layout)
+
+    expect(remote.dirs.size).toBe(5)
+    expect(remote.files.size).toBe(15)
   })
 
   it('keeps everything when the remote has no more than keep', async () => {
@@ -198,9 +243,8 @@ describe('pruning old backups', () => {
 
   it('removes the bookkeeping row of each pruned run', async () => {
     const remote = seedRemote(3)
-    for (let day = 1; day <= 3; day++) {
-      await recordSuccessfulBackup(db, target, { stamp: stamp(day), createdAt: new Date() }, runDir(day), ['manifest.json'])
-    }
+    expect(archiveRows()).toEqual([runDir(1), runDir(2), runDir(3)])
+
     await pruneUntilDone(1, remote.layout)
 
     expect(archiveRows()).toEqual([runDir(3)])

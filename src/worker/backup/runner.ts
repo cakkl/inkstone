@@ -3,7 +3,7 @@ import { truncateText } from '@shared/text-utils'
 import type { S3Config, WebdavConfig } from '@shared/types'
 import type { Env } from '../env'
 import { decryptSecret } from '../lib/crypto'
-import { deliverBackupBatch } from './batch'
+import { deliverBackupStep } from './batch'
 import { friendlyError } from './common'
 import type { TargetRow } from './engine'
 import {
@@ -13,6 +13,7 @@ import {
   listRunTasks,
   loadRunPlan,
   persistRun,
+  planStepCount,
   summarizeTasks,
   updateTargetStates,
   type BackupPlan,
@@ -105,7 +106,8 @@ export async function runBackupChunk(env: Env, runId: string): Promise<boolean> 
     if (pending.phase === 'cleanup') {
       await continueCleanup(env, run, target, pending, controller.signal)
     } else {
-      const progress = await deliverBackupBatch(
+      // 一步 = 一卷 tar（或最后一步的控制文件）。`done_files` 记的是已完成的步数。
+      const progress = await deliverBackupStep(
         env,
         run.user_id,
         target,
@@ -113,14 +115,14 @@ export async function runBackupChunk(env: Env, runId: string): Promise<boolean> 
         pending.done_files,
         controller.signal,
       )
-      const doneFiles = pending.done_files + progress.files
+      const doneSteps = pending.done_files + 1
       await advanceBackupTask(env, pending.id, {
-        doneFiles,
+        doneFiles: doneSteps,
         files: pending.files + progress.files,
         bytes: pending.bytes + progress.bytes,
       })
-      if (doneFiles >= plan.files.length) {
-        await completeTask(env, run, target, pending, plan, plan.files.length)
+      if (doneSteps >= planStepCount(plan)) {
+        await completeTask(env, run, target, pending, plan)
       }
     }
   } catch (error) {
@@ -142,7 +144,6 @@ async function completeTask(
   target: TargetRow,
   task: BackupTaskRow,
   plan: BackupPlan,
-  fileCount: number,
 ): Promise<void> {
   let warning: string | null = null
   try {
@@ -158,7 +159,7 @@ async function completeTask(
     warning = truncateText(friendlyError(error), 1000)
   }
 
-  await finishTask(env, task.id, fileCount, warning)
+  await finishTask(env, task.id, warning)
 }
 
 /** 清理阶段的一次推进。删到预算用完就返回，剩下的留给下一轮。 */
@@ -172,7 +173,7 @@ async function continueCleanup(
   const keep = await retentionCount(env, run.user_id)
   const outcome = await runCleanup(env, target, keep, signal)
   if (outcome.more) return
-  await finishTask(env, task.id, task.files, null)
+  await finishTask(env, task.id, null)
 }
 
 async function runCleanup(
@@ -211,14 +212,13 @@ async function setTaskPhase(env: Env, taskId: string, phase: 'upload' | 'cleanup
 async function finishTask(
   env: Env,
   taskId: string,
-  fileCount: number,
   warning: string | null,
 ): Promise<void> {
   await env.DB.prepare(
-    `UPDATE backup_tasks SET status = 'success', warning = ?2, error = NULL, done_files = ?3,
-       finished_at = ?4, phase = 'cleanup'
+    `UPDATE backup_tasks SET status = 'success', warning = ?2, error = NULL,
+       finished_at = ?3, phase = 'cleanup'
      WHERE id = ?1`,
-  ).bind(taskId, warning, fileCount, Date.now()).run()
+  ).bind(taskId, warning, Date.now()).run()
 }
 
 async function finalizeRun(env: Env, run: RunRow, tasks: BackupTaskRow[]): Promise<void> {
