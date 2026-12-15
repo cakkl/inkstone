@@ -723,7 +723,7 @@ export const ZH_CN_MESSAGES = {
     "settings.mcp_ai_search_reindex_title": "重建 AI 搜索索引？",
     "settings.mcp_ai_search_reindexed": "已将 {count} 篇笔记加入重建队列",
     "settings.mcp_ai_search_unavailable": "不可用",
-    "settings.mcp_ai_search_unavailable_desc": "这个部署还没有配置 Workers AI，因此 AI 搜索保持关闭，使用关键词搜索。在 wrangler.toml 中添加 AI 绑定即可启用。",
+    "settings.mcp_ai_search_unavailable_desc": "这个部署还没有配置 Workers AI，因此 AI 搜索保持关闭，使用关键词搜索。在 cloudflare.config.ts 中添加 AI 绑定即可启用。",
     "settings.mcp_api_key_copy_warning": "请立即复制此密钥——之后不会再显示",
     "settings.mcp_api_key_create": "创建密钥",
     "settings.mcp_api_key_created": "API 密钥已创建",

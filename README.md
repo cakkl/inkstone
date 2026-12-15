@@ -81,7 +81,7 @@ Existing databases are upgraded automatically through versioned, idempotent migr
 | `npm run test:unit` | Run the Vitest unit test suite |
 | `npm run i18n:check` | Verify parity between the English and Chinese locale resources |
 | `npm run build` | Type-check and create a production build |
-| `npm run deploy:kv` | Build and deploy with `wrangler.kv.toml` |
+| `npm run deploy:kv` | Build and deploy with KV attachment storage (`cf deploy --mode kv`) |
 | `npm run deploy:demo` | Build and deploy the static browser-only demo |
 | `npm run test:e2e` | Exercise the API against a running disposable local instance |
 

@@ -17,29 +17,29 @@
     "node": "^26.0.0"
   },
   "scripts": {
-    "dev": "vite",
-    "dev:ai": "vite --mode ai",
-    "dev:kv": "vite --mode kv",
+    "dev": "cf dev",
+    "dev:ai": "cf dev --mode ai",
+    "dev:kv": "cf dev --mode kv",
     "dev:demo": "vite --mode demo",
-    "build": "tsc -b && vite build",
-    "build:kv": "tsc -b && vite build --mode kv",
+    "build": "tsc -b && cf build",
+    "build:kv": "tsc -b && cf build --mode kv",
     "build:demo": "tsc -b && vite build --mode demo",
     "preview": "npm run build && vite preview",
-    "preview:deploy": "npm run build && npx wrangler preview --config dist/inkstone/wrangler.json --name preview",
-    "preview:delete": "npx wrangler preview delete --config dist/inkstone/wrangler.json --name preview --skip-confirmation",
-    "deploy": "npm run build && npx wrangler deploy --config dist/inkstone/wrangler.json",
-    "deploy:kv": "npm run build:kv && npx wrangler deploy --config dist/inkstone/wrangler.json",
-    "deploy:check": "npm run build && npx wrangler deploy --dry-run --config dist/inkstone/wrangler.json",
-    "deploy:check:kv": "npm run build:kv && npx wrangler deploy --dry-run --config dist/inkstone/wrangler.json",
-    "deploy:demo": "npm run build:demo && npx wrangler deploy --config wrangler.demo.toml",
+    "preview:deploy": "tsc -b && cf previews deploy --preview-name preview",
+    "preview:delete": "cf previews delete preview --worker inkstone",
+    "deploy": "tsc -b && cf deploy",
+    "deploy:kv": "tsc -b && cf deploy --mode kv",
+    "deploy:check": "tsc -b && cf deploy --dry-run",
+    "deploy:check:kv": "tsc -b && cf deploy --dry-run --mode kv",
+    "deploy:demo": "npm run build:demo && cf deploy ./dist/demo --mode demo",
     "typecheck": "tsc -b",
     "typecheck:force": "tsc -b --force",
     "test:unit": "vitest run --config vitest.config.ts",
     "i18n:check": "node scripts/check-i18n.mjs",
     "verify": "npm run typecheck && npm run i18n:check && npm run test:unit && npm run build",
     "test:e2e": "node scripts/e2e.mjs",
-    "cf-typegen": "wrangler types",
-    "cf-typegen:kv": "wrangler types --config wrangler.kv.toml"
+    "cf-typegen": "cf workers types",
+    "cf-typegen:kv": "cf workers types --mode kv"
   },
   "dependencies": {
     "@cloudflare/workers-oauth-provider": "^1.4.2",
@@ -79,7 +79,7 @@
     "zustand": "^5.0.14"
   },
   "devDependencies": {
-    "@cloudflare/vite-plugin": "^1.72.2",
+    "@cloudflare/vite-plugin": "^2.0.3",
     "@cloudflare/workers-types": "^5.20261122.2",
     "@tailwindcss/vite": "^4.3.3",
     "@types/node": "^26.6.12",
@@ -87,13 +87,13 @@
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.2.3",
     "@vitejs/plugin-react": "^6.3.1",
+    "cf": "^1.1.0",
     "jsdom": "^31.3.0",
     "tailwindcss": "^4.3.3",
     "typescript": "^7.0.2",
     "typescript-legacy": "npm:typescript@5.9.3",
     "vite": "^8.4.3",
-    "vitest": "^5.1.2",
-    "wrangler": "4.173.1"
+    "vitest": "^5.1.2"
   },
   "overrides": {
     "cross-spawn": "^7.1.2",

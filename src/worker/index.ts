@@ -12,6 +12,7 @@ import { purgeRevokedMcpApiKeys } from './mcp/api-keys'
 import { purgeExpiredMcpOperations } from './mcp/operations'
 import { purgeExpiredOperationalData } from './lib/maintenance'
 import { ApiError } from './lib/errors'
+import { withDurableExports } from './lib/durable'
 import { normalizeRepeatedOAuthResource } from './lib/oauth-request'
 
 export { SyncHub } from './realtime/sync-hub'
@@ -38,17 +39,19 @@ export default {
         { status: error.status },
       )
     }
-    const provider = createOAuthProvider(oauthRequest, env)
+    const runtimeEnv = withDurableExports(env, ctx)
+    const provider = createOAuthProvider(oauthRequest, runtimeEnv)
     if (new URL(oauthRequest.url).pathname === OAUTH_AUTHORIZATION_SERVER_METADATA) {
-      return oauthMetadataWithoutIssParameter(provider, oauthRequest, env, ctx)
+      return oauthMetadataWithoutIssParameter(provider, oauthRequest, runtimeEnv, ctx)
     }
-    return provider.fetch(oauthRequest, env, ctx)
+    return provider.fetch(oauthRequest, runtimeEnv, ctx)
   },
 
   async scheduled(_event: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     ctx.waitUntil((async () => {
+      const runtimeEnv = withDurableExports(env, ctx)
       try {
-        await initializeDatabase(env)
+        await initializeDatabase(runtimeEnv)
       } catch (error) {
         console.error('[inkstone] Scheduled run skipped: database initialization failed', error)
         return
@@ -56,24 +59,24 @@ export default {
 
       // 轻维护：每个任务只有一两次查询，并发也不会把 D1 压垮。
       await runScheduledTasks('maintenance', [
-        ['attachments', () => runAttachmentCleanup(env)],
-        ['mcp-operations', () => purgeExpiredMcpOperations(env.DB)],
-        ['operational-data', () => purgeExpiredOperationalData(env.DB)],
-        ['mcp-api-keys', () => purgeRevokedMcpApiKeys(env.DB)],
-        ['oauth', () => purgeExpiredOAuthData(env)],
-        ['summary-purge', () => drainPendingPurges(env)],
-        ['fts-index', () => drainAllFtsQueues(env.DB)],
+        ['attachments', () => runAttachmentCleanup(runtimeEnv)],
+        ['mcp-operations', () => purgeExpiredMcpOperations(runtimeEnv.DB)],
+        ['operational-data', () => purgeExpiredOperationalData(runtimeEnv.DB)],
+        ['mcp-api-keys', () => purgeRevokedMcpApiKeys(runtimeEnv.DB)],
+        ['oauth', () => purgeExpiredOAuthData(runtimeEnv)],
+        ['summary-purge', () => drainPendingPurges(runtimeEnv)],
+        ['fts-index', () => drainAllFtsQueues(runtimeEnv.DB)],
       ], 3)
 
       // 重活：会连续发大量读写（备份快照、逐篇 embedding、逐篇摘要），
       // 与上面的轻维护分开跑，避免所有任务的第一批查询同时压到 D1。
       await runScheduledTasks('batch', [
-        ['backup', () => runScheduledBackups(env)],
-        ['ai-index', () => drainAiIndexQueue(env, AI_INDEX_DRAIN_BUDGET)],
+        ['backup', () => runScheduledBackups(runtimeEnv)],
+        ['ai-index', () => drainAiIndexQueue(runtimeEnv, AI_INDEX_DRAIN_BUDGET)],
         // prompt 升版后旧摘要按新口径重算；重算完就不再命中。
-        ['summary-prompt-upgrade', () => requeueSummariesForNewPromptVersion(env.DB)],
+        ['summary-prompt-upgrade', () => requeueSummariesForNewPromptVersion(runtimeEnv.DB)],
         // 每小时最多 25 篇；额度耗尽会在内部 break，不会烧超。
-        ['summary-queue', () => drainSummaryQueue(env, 25)],
+        ['summary-queue', () => drainSummaryQueue(runtimeEnv, 25)],
       ], 2)
     })())
   },

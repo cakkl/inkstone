@@ -722,7 +722,7 @@ export const EN_US_MESSAGES = {
     "settings.mcp_ai_search_reindex_title": "Rebuild the AI search index?",
     "settings.mcp_ai_search_reindexed": "Queued {count} notes for re-indexing",
     "settings.mcp_ai_search_unavailable": "Unavailable",
-    "settings.mcp_ai_search_unavailable_desc": "Workers AI is not configured for this deployment, so AI search stays off and keyword search is used. Add the AI binding in wrangler.toml to enable it.",
+    "settings.mcp_ai_search_unavailable_desc": "Workers AI is not configured for this deployment, so AI search stays off and keyword search is used. Add the AI binding in cloudflare.config.ts to enable it.",
     "settings.mcp_api_key_copy_warning": "Copy this key now — it will never be shown again",
     "settings.mcp_api_key_create": "Create key",
     "settings.mcp_api_key_created": "API key created",

@@ -82,7 +82,7 @@ Inkstone 是运行在 Cloudflare Workers 上的浏览器笔记本。笔记始终
 | `npm run test:unit` | 运行 Vitest 单元测试 |
 | `npm run i18n:check` | 检查中英文资源键是否完整一致 |
 | `npm run build` | 类型检查并生成生产构建 |
-| `npm run deploy:kv` | 使用 `wrangler.kv.toml` 构建并部署 |
+| `npm run deploy:kv` | 使用 KV 附件存储构建并部署（`cf deploy --mode kv`） |
 | `npm run deploy:demo` | 构建并部署纯静态体验版 |
 | `npm run test:e2e` | 对正在运行的临时本地实例执行 API 端到端测试 |
 
