@@ -26,18 +26,17 @@ export async function selectQueueUsersRoundRobin(
   const requested = Math.trunc(limit)
   if (!Number.isFinite(requested) || requested <= 0) return []
   const capped = Math.min(1000, requested)
-  const cursor = await getMeta(db, cursorKey) ?? ''
-  const select = async (comparison: '>' | '<=', boundary: string, count: number) => {
-    const { results } = await db.prepare(
-      `SELECT DISTINCT user_id FROM ${table}
-        WHERE user_id ${comparison} ?1 ORDER BY user_id LIMIT ?2`,
-    ).bind(boundary, count).all<{ user_id: string }>()
-    return results.map((row) => row.user_id)
-  }
-  const users = await select('>', cursor, capped)
-  if (users.length < capped && cursor) {
-    users.push(...await select('<=', cursor, capped - users.length))
-  }
+  // 游标在 SQL 里一并读：环形顺序，cursor 之后优先、其次从头补（一次读 + 一次写游标）。
+  const { results } = await db
+    .prepare(
+      `SELECT user_id FROM ${table}
+        GROUP BY user_id
+        ORDER BY (user_id > COALESCE((SELECT value FROM app_meta WHERE key = ?1), '')) DESC, user_id
+        LIMIT ?2`,
+    )
+    .bind(cursorKey, capped)
+    .all<{ user_id: string }>()
+  const users = results.map((row) => row.user_id)
   if (users.length) await setMeta(db, cursorKey, users[users.length - 1]!)
   return users
 }
