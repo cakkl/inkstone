@@ -13,6 +13,21 @@ export async function purgeExpiredOperationalData(
   limit = 500,
 ): Promise<OperationalPurgeResult> {
   const capped = Math.max(1, Math.min(1_000, Math.trunc(limit)))
+  const loginBefore = now - LOGIN_ATTEMPT_RETENTION_MS
+  // 四张表多数时候没东西可删：先一条 EXISTS 判空，空则省掉 4 条 DELETE。
+  const pending = await db
+    .prepare(
+      `SELECT
+         EXISTS (SELECT 1 FROM sessions WHERE expires_at <= ?1) AS sessions,
+         EXISTS (SELECT 1 FROM share_asset_sessions WHERE expires_at <= ?1) AS share_asset_sessions,
+         EXISTS (SELECT 1 FROM totp_login_challenges WHERE expires_at <= ?1) AS totp_login_challenges,
+         EXISTS (SELECT 1 FROM login_attempts WHERE last_fail_at < ?2) AS login_attempts`,
+    )
+    .bind(now, loginBefore)
+    .first<Record<string, number>>()
+  if (!pending || !Object.values(pending).some(Boolean)) {
+    return { sessions: 0, shareAssetSessions: 0, totpLoginChallenges: 0, loginAttempts: 0 }
+  }
   const [sessions, shareAssetSessions, totpLoginChallenges, loginAttempts] = await db.batch([
     db.prepare(
       `DELETE FROM sessions WHERE id IN (
@@ -34,7 +49,7 @@ export async function purgeExpiredOperationalData(
       `DELETE FROM login_attempts WHERE key IN (
          SELECT key FROM login_attempts WHERE last_fail_at < ?1 ORDER BY last_fail_at, key LIMIT ?2
        )`,
-    ).bind(now - LOGIN_ATTEMPT_RETENTION_MS, capped),
+    ).bind(loginBefore, capped),
   ])
   return {
     sessions: sessions.meta.changes ?? 0,

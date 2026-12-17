@@ -10,7 +10,12 @@ import { createInkstoneMcpServer, type McpAuthProps } from './server'
 import { withDurableExports } from '../lib/durable'
 import { isMcpEnabled, MCP_SUPPORTED_SCOPES } from './settings'
 
-const app = createApp()
+let app: ReturnType<typeof createApp> | undefined
+
+/** 首次需要时才建 Hono 应用：冷启动（含 cron）不为它付费。 */
+function getApp(): ReturnType<typeof createApp> {
+  return (app ??= createApp())
+}
 
 export class InkstoneMcpApi extends WorkerEntrypoint<Env, McpAuthProps> {
   async fetch(request: Request): Promise<Response> {
@@ -106,7 +111,7 @@ function providerForOrigin(origin: string, env: Env): OAuthProvider<Env> {
     apiHandler: InkstoneMcpApi,
     defaultHandler: {
       fetch(request, bindings, ctx) {
-        return app.fetch(request, bindings, ctx)
+        return getApp().fetch(request, bindings, ctx)
       },
     },
     authorizeEndpoint: `${origin}/authorize`,
