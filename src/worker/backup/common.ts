@@ -11,7 +11,8 @@ export function friendlyError(err: unknown): string {
     return 'Could not connect. Check the URL'
   }
   if (/internal error; reference/i.test(message)) {
-    return 'Could not connect. Check DNS, the port, and the TLS certificate'
+    // D1 瞬时内部错误（`internal error; reference = e_…`），别误报成 DNS / 端口 / 证书问题。
+    return 'The database is temporarily unavailable. Try again later'
   }
   return message
 }
