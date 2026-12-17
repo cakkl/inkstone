@@ -77,8 +77,12 @@ const englishOnlyPaths = [
     path.resolve('public'),
     path.resolve('.github'),
 ];
+// 双语数据文件（按 AppLocale 取值）；不放 locales 字典，避免语言包进 Worker bundle。
+const bilingualContentFiles = new Set([
+    path.resolve('src/shared/welcome-note-content.ts'),
+]);
 for (const file of englishOnlyPaths.flatMap((target) => fs.existsSync(target) ? [...walk(target)] : [])) {
-    if (file === path.join(localeRoot, 'zh-CN.ts') || !isTextSource(file))
+    if (file === path.join(localeRoot, 'zh-CN.ts') || bilingualContentFiles.has(file) || !isTextSource(file))
         continue;
     // 测试文件放行中文字面量：那里的中文是测试数据而非用户可见文本，
     // 与下面 AST 规则一致地跳过（否则 '中'.repeat(...) 这类字节长度断言会误报）。
