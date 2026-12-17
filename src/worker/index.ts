@@ -69,7 +69,8 @@ export default {
       ], 3)
 
       // 重活：会连续发大量读写（备份快照、逐篇 embedding、逐篇摘要），
-      // 与上面的轻维护分开跑，避免所有任务的第一批查询同时压到 D1。
+      // 与上面的轻维护分开跑，且串行（并发 1）：并发峰值会让 D1 同时打回
+      // 同批所有任务（`D1_ERROR: internal error`）。
       await runScheduledTasks('batch', [
         ['backup', () => runScheduledBackups(runtimeEnv)],
         ['ai-index', () => drainAiIndexQueue(runtimeEnv, AI_INDEX_DRAIN_BUDGET)],
@@ -77,7 +78,7 @@ export default {
         ['summary-prompt-upgrade', () => requeueSummariesForNewPromptVersion(runtimeEnv.DB)],
         // 每小时最多 25 篇；额度耗尽会在内部 break，不会烧超。
         ['summary-queue', () => drainSummaryQueue(runtimeEnv, 25)],
-      ], 2)
+      ], 1)
     })())
   },
 } satisfies ExportedHandler<Env>
