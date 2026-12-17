@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { runScheduledTasks } from './scheduled-tasks'
+import { isQueueOnlyCron, QUEUE_ONLY_CRON, runScheduledTasks } from './scheduled-tasks'
 
 const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 5))
 
@@ -97,5 +97,14 @@ describe('runScheduledTasks', () => {
     warns.mockRestore()
     errors.mockRestore()
     vi.useRealTimers()
+  })
+})
+
+describe('isQueueOnlyCron', () => {
+  it('只有 :15 / :45 那条 cron 只跑队列，其余（含整点）都跑全套', () => {
+    expect(isQueueOnlyCron(QUEUE_ONLY_CRON)).toBe(true)
+    expect(isQueueOnlyCron('15,45 * * * *')).toBe(true)
+    expect(isQueueOnlyCron('0 * * * *')).toBe(false)
+    expect(isQueueOnlyCron('')).toBe(false)
   })
 })

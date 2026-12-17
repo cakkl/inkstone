@@ -2,6 +2,14 @@ import { forEachConcurrent } from '../backup/concurrency'
 
 export type ScheduledTaskEntry = readonly [name: string, run: () => Promise<unknown>]
 
+/** 只跑队列 drain 的那条 cron（配置见 `cloudflare.config.ts`）。 */
+export const QUEUE_ONLY_CRON = '15,45 * * * *'
+
+/** `:15` / `:45` 只 drain 队列，整点跑全套；未知 cron 按全套处理。 */
+export function isQueueOnlyCron(cron: string): boolean {
+  return cron === QUEUE_ONLY_CRON
+}
+
 /** D1 的瞬时内部错误（`D1_ERROR: internal error; reference = e_…`），片刻后即可恢复。 */
 const TRANSIENT_D1_ERROR = /internal error; reference/i
 /** 重试前稍等，避开 D1 的瞬时抖动。 */
