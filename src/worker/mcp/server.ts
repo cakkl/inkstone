@@ -1037,7 +1037,40 @@ export function createInkstoneMcpServer(options: InkstoneMcpServerOptions): McpS
     })),
   )
 
+  installCachedToolsList(server, canWrite, canTrash)
   return server
+}
+
+type ToolsListResult = { tools: Array<Record<string, unknown>> }
+type ToolsListHandler = (request: unknown, ctx: unknown) => unknown
+
+/**
+ * tools/list 的输出只取决于 scope；SDK 每请求都会对 40 个工具深扫 schema 并重建定义对象，
+ * 这里按 scope 组合缓存首次结果（依赖 SDK 私有字段 `_requestHandlers`，版本已锁定）。
+ */
+const LISTED_TOOLS_CACHE = new Map<string, ToolsListResult>()
+
+function installCachedToolsList(server: McpServer, canWrite: boolean, canTrash: boolean): void {
+  const key = `${canWrite ? 'w' : '-'}${canTrash ? 't' : '-'}`
+  const protocol = server.server as unknown as {
+    _requestHandlers: Map<string, ToolsListHandler>
+    setRequestHandler: (method: string, handler: ToolsListHandler) => void
+  }
+  const original = protocol._requestHandlers.get('tools/list')
+  if (!original) return
+  protocol.setRequestHandler('tools/list', (request, ctx) => {
+    const cached = LISTED_TOOLS_CACHE.get(key)
+    if (cached) return cached
+    return Promise.resolve(original(request, ctx)).then((result) => {
+      const list = result as ToolsListResult
+      // 去空键：SDK 铺的 `execution: undefined` 会让编解码每请求整表复制。
+      for (const tool of list.tools ?? []) {
+        if (tool.execution === undefined) delete tool.execution
+      }
+      LISTED_TOOLS_CACHE.set(key, list)
+      return list
+    })
+  })
 }
 
 async function customTool(
