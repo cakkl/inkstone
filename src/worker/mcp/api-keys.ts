@@ -10,7 +10,7 @@
 import { sha256Hex, toBase64Url } from '../lib/encoding'
 import { ApiError } from '../lib/errors'
 import { newId } from '../lib/id'
-import { getMcpPreferences, grantedMcpScopes, MCP_SUPPORTED_SCOPES } from './settings'
+import { getMcpPreferences, grantedMcpScopes, MCP_ENABLED_KEY, MCP_SUPPORTED_SCOPES } from './settings'
 
 const KEY_PREFIX = 'ink_'
 const ACTIVE_KEYS_MAX = 50
@@ -29,6 +29,8 @@ export interface McpApiKeyAuth {
   userId: string
   role: 'owner' | 'member'
   scopes: string[]
+  /** 同一条查询顺带读出的 MCP 总开关，`/mcp` 不必再查 `app_meta`。 */
+  mcpEnabled: boolean
 }
 
 interface ApiKeyRow {
@@ -36,6 +38,7 @@ interface ApiKeyRow {
   role: string
   scopes: string
   last_used_at: number | null
+  mcp_enabled: string | null
 }
 
 const LAST_USED_WRITE_INTERVAL_MS = 10 * 60 * 1000
@@ -144,10 +147,11 @@ export async function verifyMcpApiKey(
   if (!parsed) return null
   const keyHash = await sha256Hex(parsed)
   const row = await db.prepare(
-    `SELECT k.user_id, k.scopes, k.last_used_at, u.role
+    `SELECT k.user_id, k.scopes, k.last_used_at, u.role,
+            (SELECT value FROM app_meta WHERE key = ?2) AS mcp_enabled
        FROM mcp_api_keys k JOIN users u ON u.id = k.user_id
       WHERE k.key_hash = ?1 AND k.revoked_at IS NULL`,
-  ).bind(keyHash).first<ApiKeyRow>()
+  ).bind(keyHash, MCP_ENABLED_KEY).first<ApiKeyRow>()
   if (!row || (row.role !== 'owner' && row.role !== 'member')) return null
   if (!row.last_used_at || now - row.last_used_at > LAST_USED_WRITE_INTERVAL_MS) {
     await db.prepare(`UPDATE mcp_api_keys SET last_used_at = ?1 WHERE key_hash = ?2
@@ -158,5 +162,6 @@ export async function verifyMcpApiKey(
     userId: row.user_id,
     role: row.role === 'owner' ? 'owner' : 'member',
     scopes: row.scopes.split(' ').filter(Boolean),
+    mcpEnabled: row.mcp_enabled !== '0',
   }
 }

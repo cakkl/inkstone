@@ -8,7 +8,7 @@ export const MCP_SCOPES = {
 
 export const MCP_SUPPORTED_SCOPES = Object.values(MCP_SCOPES)
 
-const MCP_ENABLED_KEY = 'mcp-enabled-v1'
+export const MCP_ENABLED_KEY = 'mcp-enabled-v1'
 
 export interface McpPreferences {
   writeEnabled: boolean
@@ -25,6 +25,19 @@ interface McpPreferencesRow {
 export async function isMcpEnabled(db: D1Database): Promise<boolean> {
   const stored = await getMeta(db, MCP_ENABLED_KEY)
   return stored !== '0'
+}
+
+/** 一条查询同时读 MCP 总开关与账号角色（`/mcp` 每请求都要这两项）；账号不存在返回 null。 */
+export async function readMcpAccess(
+  db: D1Database,
+  userId: string,
+): Promise<{ enabled: boolean; role: string } | null> {
+  const row = await db.prepare(
+    `SELECT u.role AS role,
+            (SELECT value FROM app_meta WHERE key = ?2) AS enabled
+       FROM users u WHERE u.id = ?1`,
+  ).bind(userId, MCP_ENABLED_KEY).first<{ role: string; enabled: string | null }>()
+  return row ? { enabled: row.enabled !== '0', role: row.role } : null
 }
 
 export async function setMcpEnabled(db: D1Database, enabled: boolean): Promise<void> {

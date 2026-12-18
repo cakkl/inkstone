@@ -6,9 +6,9 @@ import { initializeDatabase } from '../db/schema'
 import type { Env } from '../env'
 import { consumeAttemptBudget, ThrottleError } from '../lib/throttle'
 import { parseApiKey, verifyMcpApiKey } from './api-keys'
-import { createInkstoneMcpServer, type McpAuthProps } from './server'
+import { createInkstoneMcpServer, type InkstoneMcpServerOptions, type McpAuthProps } from './server'
 import { withDurableExports } from '../lib/durable'
-import { isMcpEnabled, MCP_SUPPORTED_SCOPES } from './settings'
+import { isMcpEnabled, MCP_SUPPORTED_SCOPES, readMcpAccess } from './settings'
 
 let app: ReturnType<typeof createApp> | undefined
 
@@ -34,48 +34,86 @@ export class InkstoneMcpApi extends WorkerEntrypoint<Env, McpAuthProps> {
   private async handleRequest(request: Request): Promise<Response> {
     const env = withDurableExports(this.env, this.ctx)
     const database = await initializeDatabase(env)
-    if (!await isMcpEnabled(env.DB)) {
-      return Response.json({ error: 'MCP is disabled in Inkstone settings' }, { status: 403 })
-    }
     const auth = this.ctx.props
     if (!isAuthProps(auth)) return Response.json({ error: 'Invalid OAuth grant' }, { status: 401 })
-    const user = await env.DB.prepare(`SELECT role FROM users WHERE id = ?1`)
-      .bind(auth.userId)
-      .first<{ role: string }>()
-    if (!user) return Response.json({ error: 'Inkstone account no longer exists' }, { status: 401 })
+
+    // API key 路径的开关已在 verifyMcpApiKey 顺带读出；OAuth grant 的 props 是签发时快照，得现查。
+    let role: 'owner' | 'member' = auth.role
+    const fresh = auth.freshAccess
+    if (fresh) {
+      if (!fresh.mcpEnabled) return mcpDisabled()
+    } else {
+      const access = await readMcpAccess(env.DB, auth.userId)
+      if (!access) {
+        // 账号已删：保持「先判总开关、再报账号不存在」的原有顺序。
+        if (!await isMcpEnabled(env.DB)) return mcpDisabled()
+        return Response.json({ error: 'Inkstone account no longer exists' }, { status: 401 })
+      }
+      if (!access.enabled) return mcpDisabled()
+      role = access.role === 'owner' ? 'owner' : 'member'
+    }
 
     const requestUrl = new URL(request.url)
     const origin = canonicalOrigin(request, env.PUBLIC_URL)
     const canonicalHost = new URL(origin).hostname
-    const handler = createMcpHandler(
-      () => createInkstoneMcpServer({
-        env,
-        auth: { ...auth, role: user.role === 'owner' ? 'owner' : 'member' },
-        origin,
-        ftsEnabled: database.ftsEnabled,
-        executionCtx: this.ctx,
-      }),
-      {
-        route: '/mcp',
-        legacy: 'stateless',
-        responseMode: 'auto',
-        corsOptions: {
-          origin,
-          headers: 'Authorization, Content-Type, MCP-Protocol-Version, MCP-Session-Id',
-          exposeHeaders: 'MCP-Protocol-Version, MCP-Session-Id',
-        },
-        allowedHostnames: [...new Set([requestUrl.hostname, canonicalHost])],
-        allowedOriginHostnames: [...new Set([
-          requestUrl.hostname,
-          canonicalHost,
-          'localhost',
-          '127.0.0.1',
-          '::1',
-        ])],
-      },
-    )
-    return handler(request, env, this.ctx)
+    // handler 按 origin+host 缓存；每请求的 env / auth / ctx 经 WeakMap 交给 server 工厂。
+    requestServerOptions.set(request, {
+      env,
+      auth: { userId: auth.userId, role, scopes: auth.scopes },
+      origin,
+      ftsEnabled: database.ftsEnabled,
+      executionCtx: this.ctx,
+    })
+    return mcpHandlerFor(origin, requestUrl.hostname, canonicalHost)(request, env, this.ctx)
   }
+}
+
+function mcpDisabled(): Response {
+  return Response.json({ error: 'MCP is disabled in Inkstone settings' }, { status: 403 })
+}
+
+type McpHttpHandler = (request: Request, env: Env, ctx: ExecutionContext) => Promise<Response>
+
+/** 缓存键含请求来源 host（PUBLIC_URL 未设时 origin 取自请求）；正常只有 1~2 条，超限整体清空。 */
+const CACHE_LIMIT = 8
+
+/** 按 origin+host 缓存 handler：SDK 每请求现建会重复分配 event bus、listen router、legacy 兜底等对象。 */
+const mcpHandlers = new Map<string, McpHttpHandler>()
+/** 用请求对象作键：SDK 在 modern 与 legacy 路径都把同一个 Request 传给工厂。 */
+const requestServerOptions = new WeakMap<Request, InkstoneMcpServerOptions>()
+
+function mcpHandlerFor(origin: string, requestHostname: string, canonicalHost: string): McpHttpHandler {
+  const key = `${origin}|${requestHostname}`
+  const cached = mcpHandlers.get(key)
+  if (cached) return cached
+  const handler: McpHttpHandler = createMcpHandler(
+    ({ requestInfo }) => {
+      const options = requestInfo ? requestServerOptions.get(requestInfo) : undefined
+      if (!options) throw new Error('Missing Inkstone MCP server options for request')
+      return createInkstoneMcpServer(options)
+    },
+    {
+      route: '/mcp',
+      legacy: 'stateless',
+      responseMode: 'auto',
+      corsOptions: {
+        origin,
+        headers: 'Authorization, Content-Type, MCP-Protocol-Version, MCP-Session-Id',
+        exposeHeaders: 'MCP-Protocol-Version, MCP-Session-Id',
+      },
+      allowedHostnames: [...new Set([requestHostname, canonicalHost])],
+      allowedOriginHostnames: [...new Set([
+        requestHostname,
+        canonicalHost,
+        'localhost',
+        '127.0.0.1',
+        '::1',
+      ])],
+    },
+  )
+  if (mcpHandlers.size >= CACHE_LIMIT) mcpHandlers.clear()
+  mcpHandlers.set(key, handler)
+  return handler
 }
 
 export function createOAuthProvider(request: Request, env: Env): OAuthProvider<Env> {
@@ -87,6 +125,12 @@ export function providerForScheduled(env: Env): OAuthProvider<Env> {
   const origin = configuredOrigin(env.PUBLIC_URL) ?? 'https://inkstone.invalid'
   return providerForOrigin(origin, env)
 }
+
+/**
+ * OAuthProvider 构造要跑整套选项校验（线上 profile 占 /mcp 热路径 ~2.7%），实例不存请求状态 ⇒ 按 origin 缓存。
+ * env 一并记最新：`clientRegistrationCallback` 的入参只有请求副本，拿不到 env。
+ */
+const oauthProviders = new Map<string, { provider: OAuthProvider<Env>; env: Env }>()
 
 const PURGE_CURSOR_KEY = 'purge-cursor'
 
@@ -105,8 +149,13 @@ export async function purgeExpiredOAuthData(env: Env): Promise<void> {
 }
 
 function providerForOrigin(origin: string, env: Env): OAuthProvider<Env> {
+  const cached = oauthProviders.get(origin)
+  if (cached) {
+    cached.env = env
+    return cached.provider
+  }
   const mcpResource = `${origin}/mcp`
-  return new OAuthProvider<Env>({
+  const provider = new OAuthProvider<Env>({
     apiRoute: '/mcp',
     apiHandler: InkstoneMcpApi,
     defaultHandler: {
@@ -148,18 +197,25 @@ function providerForOrigin(origin: string, env: Env): OAuthProvider<Env> {
         return null
       }
       return {
-        props: { userId: auth.userId, role: auth.role, scopes: auth.scopes },
+        props: {
+          userId: auth.userId,
+          role: auth.role,
+          scopes: auth.scopes,
+          freshAccess: { mcpEnabled: auth.mcpEnabled },
+        },
         audience: mcpResource,
       }
     },
     clientRegistrationCallback: async ({ request }) => {
-      await initializeDatabase(env)
-      if (!await isMcpEnabled(env.DB)) {
+      const currentEnv = oauthProviders.get(origin)?.env
+      if (!currentEnv) return { code: 'server_error', description: 'Registration unavailable', status: 500 }
+      await initializeDatabase(currentEnv)
+      if (!await isMcpEnabled(currentEnv.DB)) {
         return { code: 'access_denied', description: 'MCP is disabled', status: 403 }
       }
       const ip = request.headers.get('CF-Connecting-IP')?.slice(0, 80) || 'unknown'
       try {
-        await consumeAttemptBudget(env.DB, [{
+        await consumeAttemptBudget(currentEnv.DB, [{
           key: `mcp-dcr:${ip}`,
           maxAttempts: 20,
           windowMs: 60 * 60 * 1000,
@@ -182,6 +238,9 @@ function providerForOrigin(origin: string, env: Env): OAuthProvider<Env> {
       }
     },
   })
+  if (oauthProviders.size >= CACHE_LIMIT) oauthProviders.clear()
+  oauthProviders.set(origin, { provider, env })
+  return provider
 }
 
 function canonicalOrigin(request: Request, value?: string): string {
@@ -204,8 +263,15 @@ function configuredOrigin(value?: string): string | null {
 function isAuthProps(value: unknown): value is McpAuthProps {
   if (!value || typeof value !== 'object') return false
   const props = value as Partial<McpAuthProps>
-  return typeof props.userId === 'string' &&
+  if (!(typeof props.userId === 'string' &&
     (props.role === 'owner' || props.role === 'member') &&
     Array.isArray(props.scopes) &&
-    props.scopes.every((scope) => typeof scope === 'string')
+    props.scopes.every((scope) => typeof scope === 'string'))) return false
+  const fresh = props.freshAccess
+  if (fresh !== undefined) {
+    if (typeof fresh !== 'object' || fresh === null || typeof fresh.mcpEnabled !== 'boolean') {
+      return false
+    }
+  }
+  return true
 }

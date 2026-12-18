@@ -57,6 +57,8 @@ export interface McpAuthProps {
   userId: string
   role: 'owner' | 'member'
   scopes: string[]
+  /** API key 路径专用：verifyMcpApiKey 本次查询已顺带读出开关，`/mcp` 据此不再重复查库。 */
+  freshAccess?: { mcpEnabled: boolean }
 }
 
 export interface InkstoneMcpServerOptions {
