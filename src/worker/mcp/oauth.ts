@@ -1,11 +1,11 @@
 import { OAuthProvider } from '@cloudflare/workers-oauth-provider'
 import { WorkerEntrypoint } from 'cloudflare:workers'
-import { createMcpHandler } from 'agents/mcp/server'
 import { createApp } from '../app'
 import { initializeDatabase } from '../db/schema'
 import type { Env } from '../env'
 import { consumeAttemptBudget, ThrottleError } from '../lib/throttle'
 import { parseApiKey, verifyMcpApiKey } from './api-keys'
+import { createInkstoneMcpHandler, type McpHttpHandler } from './http'
 import { createInkstoneMcpServer, type InkstoneMcpServerOptions, type McpAuthProps } from './server'
 import { withDurableExports } from '../lib/durable'
 import { isMcpEnabled, MCP_SUPPORTED_SCOPES, readMcpAccess } from './settings'
@@ -56,15 +56,14 @@ export class InkstoneMcpApi extends WorkerEntrypoint<Env, McpAuthProps> {
     const requestUrl = new URL(request.url)
     const origin = canonicalOrigin(request, env.PUBLIC_URL)
     const canonicalHost = new URL(origin).hostname
-    // handler 按 origin+host 缓存；每请求的 env / auth / ctx 经 WeakMap 交给 server 工厂。
-    requestServerOptions.set(request, {
+    // handler 按 origin+host 缓存；每请求的 env / auth / ctx 作为上下文交给 server 工厂。
+    return mcpHandlerFor(origin, requestUrl.hostname, canonicalHost)(request, {
       env,
       auth: { userId: auth.userId, role, scopes: auth.scopes },
       origin,
       ftsEnabled: database.ftsEnabled,
       executionCtx: this.ctx,
     })
-    return mcpHandlerFor(origin, requestUrl.hostname, canonicalHost)(request, env, this.ctx)
   }
 }
 
@@ -72,45 +71,32 @@ function mcpDisabled(): Response {
   return Response.json({ error: 'MCP is disabled in Inkstone settings' }, { status: 403 })
 }
 
-type McpHttpHandler = (request: Request, env: Env, ctx: ExecutionContext) => Promise<Response>
-
 /** 缓存键含请求来源 host（PUBLIC_URL 未设时 origin 取自请求）；正常只有 1~2 条，超限整体清空。 */
 const CACHE_LIMIT = 8
 
 /** 按 origin+host 缓存 handler：SDK 每请求现建会重复分配 event bus、listen router、legacy 兜底等对象。 */
-const mcpHandlers = new Map<string, McpHttpHandler>()
-/** 用请求对象作键：SDK 在 modern 与 legacy 路径都把同一个 Request 传给工厂。 */
-const requestServerOptions = new WeakMap<Request, InkstoneMcpServerOptions>()
+const mcpHandlers = new Map<string, McpHttpHandler<InkstoneMcpServerOptions>>()
 
-function mcpHandlerFor(origin: string, requestHostname: string, canonicalHost: string): McpHttpHandler {
+function mcpHandlerFor(
+  origin: string,
+  requestHostname: string,
+  canonicalHost: string,
+): McpHttpHandler<InkstoneMcpServerOptions> {
   const key = `${origin}|${requestHostname}`
   const cached = mcpHandlers.get(key)
   if (cached) return cached
-  const handler: McpHttpHandler = createMcpHandler(
-    ({ requestInfo }) => {
-      const options = requestInfo ? requestServerOptions.get(requestInfo) : undefined
-      if (!options) throw new Error('Missing Inkstone MCP server options for request')
-      return createInkstoneMcpServer(options)
-    },
-    {
-      route: '/mcp',
-      legacy: 'stateless',
-      responseMode: 'auto',
-      corsOptions: {
-        origin,
-        headers: 'Authorization, Content-Type, MCP-Protocol-Version, MCP-Session-Id',
-        exposeHeaders: 'MCP-Protocol-Version, MCP-Session-Id',
-      },
-      allowedHostnames: [...new Set([requestHostname, canonicalHost])],
-      allowedOriginHostnames: [...new Set([
-        requestHostname,
-        canonicalHost,
-        'localhost',
-        '127.0.0.1',
-        '::1',
-      ])],
-    },
-  )
+  const handler = createInkstoneMcpHandler<InkstoneMcpServerOptions>({
+    origin,
+    allowedHostnames: [...new Set([requestHostname, canonicalHost])],
+    allowedOriginHostnames: [...new Set([
+      requestHostname,
+      canonicalHost,
+      'localhost',
+      '127.0.0.1',
+      '::1',
+    ])],
+    createServer: createInkstoneMcpServer,
+  })
   if (mcpHandlers.size >= CACHE_LIMIT) mcpHandlers.clear()
   mcpHandlers.set(key, handler)
   return handler
