@@ -75,8 +75,9 @@ const MAX_IMPORT_WARNINGS = 100
 const EXPORT_LEASE_TTL_MS = 15 * 60_000
 const EXPORT_LEASE_RENEW_MS = 5 * 60_000
 
-transferRoutes.use('/export', requireAuth)
-transferRoutes.use('/import', requireAuth)
+// `.use('/export')` 只匹配精确路径；`*` 会波及其他 /api 路由，因此用 `/*`。
+transferRoutes.use('/export/*', requireAuth)
+transferRoutes.use('/import/*', requireAuth)
 transferRoutes.use('/import', async (c, next) => {
   const release = await acquireLease(
     c.env.DB,
