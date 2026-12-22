@@ -10,6 +10,7 @@ import {
   parseMarkdownBackupManifest,
   type MarkdownBackupAttachmentEntry,
   type MarkdownBackupManifest,
+  type MarkdownBackupNoteAiSettings,
   type MarkdownBackupNoteEntry,
 } from '@shared/backup-format'
 import { LIMITS } from '@shared/constants'
@@ -53,6 +54,7 @@ import { ApiError } from '../lib/errors'
 import { isValidId, newId } from '../lib/id'
 import { acquireLease } from '../lib/lease'
 import { broadcastCursor, scheduleFtsDrain } from '../lib/notify'
+import { parseUserLocale } from '../lib/user-locale'
 import { assertContentSize, FORM_BODY_LIMITS, readFormDataWithinLimit } from '../lib/request'
 import { readZip, type UnzippedEntry } from '@shared/zip'
 import {
@@ -131,7 +133,7 @@ transferRoutes.get('/export', async (c) => {
       })
     }
 
-    const snapshot = await buildSnapshot(c.env, userId)
+    const snapshot = await buildSnapshot(c.env, userId, parseUserLocale(c.get('user')?.settingsRaw))
     // Free 计划单次请求只有 10 ms CPU；超限继续打包会被 exceededCpu 杀掉，
     // 用户只看到一个 503。提前拒绝才能给出可操作的原因。
     const overflow = snapshotExportOverflow(snapshot)
@@ -165,7 +167,7 @@ transferRoutes.get('/export', async (c) => {
 /** 浏览器组包用的清单：只构建快照、返回条目元数据，不产 ZIP，因此没有 CRC32 成本。 */
 transferRoutes.get('/export/plan', async (c) => {
   const userId = c.get('userId')
-  const snapshot = await buildSnapshot(c.env, userId)
+  const snapshot = await buildSnapshot(c.env, userId, parseUserLocale(c.get('user')?.settingsRaw))
   const plan = await buildExportPlan(snapshot)
   return c.json(plan, 200, { 'Cache-Control': 'private, no-store' })
 })
@@ -407,6 +409,10 @@ interface ImportContext {
   ftsEnabled: boolean
   attachmentEntries?: Map<string, Uint8Array>
   assets?: ObsidianAssetIndex
+  /** 累计路径（小写）→ 文件夹展示属性（备份里的 `folders`）。 */
+  folderMetadata?: Map<string, FolderImportMetadata>
+  /** 本批次已写入的笔记 AI 设置，批次末尾一次性落库。 */
+  noteAiSettings?: { noteId: string; settings: MarkdownBackupNoteAiSettings }[]
 }
 
 interface SelectedImportFile {
@@ -495,6 +501,11 @@ async function importBackupFileBatch(
     const bytes = new Uint8Array(await item.file.arrayBuffer())
     await importBackupAttachment(c.env, userId, entry, bytes, ctx)
   }
+  // 文件夹只在带笔记的批次里还原：附件批次没有 folderCache，没必要为文件夹多查库。
+  if (manifest.notes.length) {
+    ctx.folderMetadata = buildBackupFolderMetadata(manifest)
+    await restoreBackupFolders(c.env.DB, userId, manifest, ctx)
+  }
   for (const item of planned.filter((entry) => entry.note)) {
     const entry = item.note!
     const bytes = new Uint8Array(await item.file.arrayBuffer())
@@ -506,10 +517,152 @@ async function importBackupFileBatch(
     }
     await importBackupMarkdown(c, userId, entry, text, manifest, ctx)
   }
+  await restoreBackupNoteAiSettings(c.env.DB, userId, ctx.noteAiSettings ?? [])
+  ctx.noteAiSettings = []
   // 标签必须在笔记之后：关联由正文 `#tag` 派生，笔记落库时才建出 tags 行，
   // 这里再补上颜色与手动标记。
   await restoreBackupTags(c.env.DB, userId, manifest)
   await restoreBackupSummaries(c.env.DB, userId, manifest, ctx)
+  if (manifest.notes.length) await restoreBackupFolderSettings(c.env.DB, userId, manifest, ctx)
+}
+
+/** 备份里 `folders` 的累计路径（小写）→ 展示属性。 */
+function buildBackupFolderMetadata(manifest: MarkdownBackupManifest): Map<string, FolderImportMetadata> {
+  const out = new Map<string, FolderImportMetadata>()
+  for (const folder of manifest.folders ?? []) {
+    out.set(folder.path.join('/').toLowerCase(), {
+      icon: folder.icon,
+      color: folder.color,
+      position: folder.position,
+    })
+  }
+  return out
+}
+
+/** 备份里的文件夹（含空文件夹）：先建出来并带上图标 / 颜色 / 排序。 */
+async function restoreBackupFolders(
+  db: D1Database,
+  userId: string,
+  manifest: MarkdownBackupManifest,
+  ctx: ImportContext,
+): Promise<void> {
+  const entries = manifest.folders ?? []
+  if (!entries.length) return
+  const sorted = [...entries].sort((a, b) => a.path.length - b.path.length)
+  for (const folder of sorted) {
+    await ensureFolderPath(db, userId, folder.path.join('/'), ctx)
+  }
+}
+
+/** 恢复文件夹级 AI 默认设置；备份里没有条目的文件夹保持本地现状。 */
+async function restoreBackupFolderSettings(
+  db: D1Database,
+  userId: string,
+  manifest: MarkdownBackupManifest,
+  ctx: ImportContext,
+): Promise<void> {
+  const entries = manifest.folderSettings ?? []
+  if (!entries.length) return
+  const rows: {
+    folderId: string
+    summaryEnabled: number | null
+    aiMode: string | null
+    autoGenerate: number | null
+    aiEnabled: number | null
+    aiSearchEnabled: number | null
+  }[] = []
+  for (const entry of entries) {
+    const folderId = await ensureFolderPath(db, userId, entry.path.join('/'), ctx)
+    if (!folderId) continue
+    rows.push({
+      folderId,
+      summaryEnabled: encodeNullableFlag(entry.summaryEnabled),
+      aiMode: entry.aiMode,
+      autoGenerate: encodeNullableFlag(entry.autoGenerate),
+      aiEnabled: encodeNullableFlag(entry.aiEnabled),
+      aiSearchEnabled: encodeNullableFlag(entry.aiSearchEnabled),
+    })
+  }
+  if (!rows.length) return
+  const now = Date.now()
+  await db.batch([
+    db.prepare(
+      `INSERT INTO folder_note_settings
+         (folder_id, user_id, summary_enabled, auto_mode, auto_generate, ai_enabled, ai_search_enabled, updated_at)
+       SELECT json_extract(j.value, '$.folderId'), ?2,
+              json_extract(j.value, '$.summaryEnabled'),
+              json_extract(j.value, '$.aiMode'),
+              json_extract(j.value, '$.autoGenerate'),
+              json_extract(j.value, '$.aiEnabled'),
+              json_extract(j.value, '$.aiSearchEnabled'),
+              ?3
+         FROM json_each(?1) AS j
+        WHERE true
+       ON CONFLICT(folder_id) DO UPDATE SET
+         summary_enabled = excluded.summary_enabled,
+         auto_mode = excluded.auto_mode,
+         auto_generate = excluded.auto_generate,
+         ai_enabled = excluded.ai_enabled,
+         ai_search_enabled = excluded.ai_search_enabled,
+         updated_at = excluded.updated_at
+       WHERE folder_note_settings.user_id = excluded.user_id`,
+    ).bind(JSON.stringify(rows), userId, now),
+    db.prepare(
+      `INSERT INTO changes (user_id, entity, entity_id, op, at)
+       SELECT ?1, 'folder', json_extract(j.value, '$.folderId'), 'upsert', ?2
+         FROM json_each(?3) AS j`,
+    ).bind(userId, now, JSON.stringify(rows)),
+  ])
+}
+
+/** 批量写回本次成功导入的笔记 AI 设置（旧备份无该字段时不会进列表）。 */
+async function restoreBackupNoteAiSettings(
+  db: D1Database,
+  userId: string,
+  updates: readonly { noteId: string; settings: MarkdownBackupNoteAiSettings }[],
+): Promise<void> {
+  if (!updates.length) return
+  const rows = JSON.stringify(updates.map(({ noteId, settings }) => ({
+    noteId,
+    aiMode: settings.aiMode,
+    autoGenerate: encodeNullableFlag(settings.autoGenerate),
+    summaryEnabled: encodeNullableFlag(settings.summaryEnabled),
+    aiEnabled: settings.aiEnabled ? 1 : 0,
+    aiSearchEnabled: settings.aiSearchEnabled ? 1 : 0,
+  })))
+  const now = Date.now()
+  await db.batch([
+    db.prepare(
+      `INSERT INTO note_ai_settings
+         (note_id, user_id, auto_mode, auto_generate, summary_enabled, ai_enabled, ai_search_enabled, updated_at)
+       SELECT json_extract(j.value, '$.noteId'), ?2,
+              json_extract(j.value, '$.aiMode'),
+              json_extract(j.value, '$.autoGenerate'),
+              json_extract(j.value, '$.summaryEnabled'),
+              json_extract(j.value, '$.aiEnabled'),
+              json_extract(j.value, '$.aiSearchEnabled'),
+              ?3
+         FROM json_each(?1) AS j
+        WHERE true
+       ON CONFLICT(note_id) DO UPDATE SET
+         auto_mode = excluded.auto_mode,
+         auto_generate = excluded.auto_generate,
+         summary_enabled = excluded.summary_enabled,
+         ai_enabled = excluded.ai_enabled,
+         ai_search_enabled = excluded.ai_search_enabled,
+         updated_at = excluded.updated_at
+       WHERE note_ai_settings.user_id = excluded.user_id`,
+    ).bind(rows, userId, now),
+    db.prepare(
+      `INSERT INTO changes (user_id, entity, entity_id, op, at)
+       SELECT ?1, 'summary', json_extract(j.value, '$.noteId'), 'upsert', ?2
+         FROM json_each(?3) AS j`,
+    ).bind(userId, now, rows),
+  ])
+}
+
+function encodeNullableFlag(value: boolean | null): number | null {
+  return value === null ? null : value ? 1 : 0
 }
 
 /** 备份恢复的标签入口：只补展示属性，关联已由笔记派生重建。 */
@@ -680,6 +833,9 @@ async function importBackupMarkdown(
     title: entry.title,
     folderId,
     isArchived: entry.archived,
+    isPinned: entry.isPinned,
+    isStarred: entry.isStarred,
+    position: entry.position,
     createdAt: importedCreatedAt,
     updatedAt: effectiveUpdatedAt,
     deletedAt,
@@ -691,7 +847,13 @@ async function importBackupMarkdown(
       return
     }
     if (ctx.conflict === 'duplicate') {
-      await insertNote(c, userId, { ...input, id: undefined, title: `${entry.title} (imported)` }, ctx)
+      const duplicateId = await insertNote(
+        c,
+        userId,
+        { ...input, id: undefined, title: `${entry.title} (imported)` },
+        ctx,
+      )
+      recordBackupNoteAiSettings(ctx, duplicateId, entry.aiSettings)
       ctx.result.createdNotes++
       return
     }
@@ -703,8 +865,10 @@ async function importBackupMarkdown(
       effectiveUpdatedAt,
       ctx,
     )
-    if (outcome === 'updated') ctx.result.updatedNotes++
-    else {
+    if (outcome === 'updated') {
+      ctx.result.updatedNotes++
+      recordBackupNoteAiSettings(ctx, existing.id, entry.aiSettings)
+    } else {
       ctx.result.skippedNotes++
       if (outcome === 'conflict') addWarning(ctx.result, `${entry.title}: the current note changed during restore and was kept`)
     }
@@ -712,6 +876,7 @@ async function importBackupMarkdown(
   }
 
   const insertedId = await insertNote(c, userId, input, ctx)
+  recordBackupNoteAiSettings(ctx, insertedId, entry.aiSettings)
   ctx.byId?.set(sourceId, {
     id: insertedId,
     title: entry.title,
@@ -719,6 +884,16 @@ async function importBackupMarkdown(
     updated_at: effectiveUpdatedAt,
   })
   ctx.result.createdNotes++
+}
+
+function recordBackupNoteAiSettings(
+  ctx: ImportContext,
+  noteId: string,
+  settings: MarkdownBackupNoteAiSettings | undefined,
+): void {
+  if (!settings) return
+  if (!ctx.noteAiSettings) ctx.noteAiSettings = []
+  ctx.noteAiSettings.push({ noteId, settings })
 }
 
 async function loadBackupAttachmentTargets(
@@ -1760,13 +1935,13 @@ async function ensureFolderPath(
     const id = newId()
     const now = Date.now()
     const isFinal = segmentIndex === segments.length - 1
-    const createdAt = isFinal ? validTimestamp(finalMetadata?.createdAt) || now : now
-    const updatedAt = isFinal
-      ? Math.max(createdAt, validTimestamp(finalMetadata?.updatedAt) || createdAt)
-      : now
-    const position = isFinal ? finiteNumber(finalMetadata?.position) ?? now : now
-    const icon = isFinal ? finalMetadata?.icon ?? null : null
-    const color = isFinal ? finalMetadata?.color ?? null : null
+    // 显式传入的 finalMetadata（JSON 导入）优先，否则取备份清单里该段的属性。
+    const metadata = (isFinal ? finalMetadata : undefined) ?? ctx.folderMetadata?.get(key)
+    const createdAt = validTimestamp(metadata?.createdAt) || now
+    const updatedAt = Math.max(createdAt, validTimestamp(metadata?.updatedAt) || createdAt)
+    const position = finiteNumber(metadata?.position) ?? now
+    const icon = metadata?.icon ?? null
+    const color = metadata?.color ?? null
     const insert = db.prepare(
       `INSERT OR IGNORE INTO folders
          (id, user_id, parent_id, name, icon, color, position, created_at, updated_at)

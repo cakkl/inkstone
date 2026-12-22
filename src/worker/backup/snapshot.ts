@@ -7,7 +7,10 @@ import {
   isBackupTagName,
   parseMarkdownBackupManifest,
   type MarkdownBackupAttachmentEntry,
+  type MarkdownBackupFolderEntry,
+  type MarkdownBackupFolderSettingsEntry,
   type MarkdownBackupManifest,
+  type MarkdownBackupNoteAiSettings,
   type MarkdownBackupNoteEntry,
   type MarkdownBackupNoteState,
   type MarkdownBackupSummaryEntry,
@@ -15,10 +18,12 @@ import {
   MARKDOWN_BACKUP_FORMAT,
   MARKDOWN_BACKUP_VERSION,
 } from '@shared/backup-format'
+import { backupReadmeText } from '@shared/backup-readme'
 import { APP_VERSION, LIMITS } from '@shared/constants'
 import { extractAttachmentIds } from '@shared/markdown-utils'
+import { organizerColorOrNull } from '@shared/organizer-colors'
 import { truncateText } from '@shared/text-utils'
-import type { ExportBundle, ExportPlan, ExportPlanEntry } from '@shared/types'
+import type { AppLocale, ExportBundle, ExportPlan, ExportPlanEntry } from '@shared/types'
 import { estimateZipSizeFromSizes } from '@shared/zip'
 import {
   hasAttachmentStorage,
@@ -31,6 +36,7 @@ import type { Env } from '../env'
 import { sha256Hex } from '../lib/encoding'
 import { ApiError } from '../lib/errors'
 import { safeAttachmentMime } from '../lib/image'
+import { isAppLocale, loadUserLocale } from '../lib/user-locale'
 
 export type BackupFileKind = 'note' | 'attachment' | 'readme' | 'manifest' | 'complete'
 
@@ -86,12 +92,15 @@ const ATTACHMENT_LOOKUP_BATCH = 200
 const ATTACHMENT_REFERENCE_RE =
   /(?:https?:\/\/[^/\s<>"']+)?\/api\/files\/([0-9a-hjkmnp-tv-z]{26})(?=$|[\s>)\]"'?#])/g
 
-export async function buildSnapshot(env: Env, userId: string): Promise<Snapshot> {
+/** `locale` 决定 `README.txt` 的语言；未传（或非法）时查一次 `users.settings` 回落。 */
+export async function buildSnapshot(env: Env, userId: string, locale?: AppLocale): Promise<Snapshot> {
+  const readmeLocale: AppLocale = isAppLocale(locale) ? locale : await loadUserLocale(env.DB, userId)
   const folderResult = await env.DB.prepare(
-    `SELECT f.id, f.parent_id, f.name, f.icon, f.color, f.position, f.created_at, f.updated_at
+    `SELECT f.id, f.parent_id, f.name, f.icon, f.color, f.position, f.created_at, f.updated_at, f.deleted_at
        FROM folders f WHERE f.user_id = ?1 ORDER BY f.position ASC, f.id ASC`,
-  ).bind(userId).all<FolderRow>()
-  const folders = folderResult.results.map(toFolder)
+  ).bind(userId).all<FolderRow & { deleted_at: number | null }>()
+  const folderRows = folderResult.results
+  const folders = folderRows.map(toFolder)
   const folderPaths = buildFolderPaths(folders)
   const attachmentsById = new Map<string, AttachmentSnapshotRow>()
 
@@ -122,6 +131,11 @@ export async function buildSnapshot(env: Env, userId: string): Promise<Snapshot>
       }
     }
     await loadReferencedAttachments(env.DB, userId, missingAttachmentIds, attachmentsById)
+    const pageAiSettings = await loadPageNoteAiSettings(
+      env.DB,
+      userId,
+      page.results.map((row) => row.id),
+    )
 
     const pageIndex = notePages.length
     const pageRefs: PlannedNoteRef[] = []
@@ -177,6 +191,10 @@ export async function buildSnapshot(env: Env, userId: string): Promise<Snapshot>
         createdAt: note.createdAt,
         updatedAt: note.updatedAt,
         deletedAt: note.deletedAt,
+        isPinned: note.isPinned,
+        isStarred: note.isStarred,
+        position: note.position,
+        ...(pageAiSettings.has(note.id) ? { aiSettings: pageAiSettings.get(note.id) } : {}),
       }
       noteEntries.push(entry)
       noteFiles.push({
@@ -225,12 +243,19 @@ export async function buildSnapshot(env: Env, userId: string): Promise<Snapshot>
 
   const readmeFile = await staticFile(
     'README.txt',
-    readme(stamp, noteEntries, attachmentEntries.length),
+    readme(stamp, noteEntries, attachmentEntries.length, readmeLocale),
     'text/plain; charset=utf-8',
     'readme',
   )
   const summaryEntries = await loadBackupSummaries(env.DB, userId, new Set(noteEntries.map((entry) => entry.id)))
   const tagEntries = await loadBackupTags(env.DB, userId)
+  const folderEntries = buildBackupFolderEntries(folderRows, folderPaths)
+  const folderSettingsEntries = await loadBackupFolderSettings(
+    env.DB,
+    userId,
+    folderPaths,
+    new Set(folderRows.filter((folder) => folder.deleted_at === null).map((folder) => folder.id)),
+  )
   const manifest: MarkdownBackupManifest = {
     format: MARKDOWN_BACKUP_FORMAT,
     version: MARKDOWN_BACKUP_VERSION,
@@ -242,6 +267,8 @@ export async function buildSnapshot(env: Env, userId: string): Promise<Snapshot>
     ...(summaryEntries.length ? { summaries: summaryEntries } : {}),
     // 只记颜色与手动标记：标签与笔记的关联由正文 `#tag` 派生，恢复时会自动重建。
     ...(tagEntries.length ? { tags: tagEntries } : {}),
+    ...(folderEntries.length ? { folders: folderEntries } : {}),
+    ...(folderSettingsEntries.length ? { folderSettings: folderSettingsEntries } : {}),
   }
   if (!parseMarkdownBackupManifest(manifest)) {
     throw new Error('The backup contains metadata that cannot be restored safely')
@@ -929,6 +956,114 @@ async function loadBackupTags(
   return entries
 }
 
+/** 按页批量读单篇 AI 设置；没有设置行（用户未改过）的笔记不会进 map。 */
+async function loadPageNoteAiSettings(
+  db: D1Database,
+  userId: string,
+  noteIds: readonly string[],
+): Promise<Map<string, MarkdownBackupNoteAiSettings>> {
+  const out = new Map<string, MarkdownBackupNoteAiSettings>()
+  if (!noteIds.length) return out
+  const { results } = await db
+    .prepare(
+      `SELECT note_id, summary_enabled, auto_mode, auto_generate, ai_enabled, ai_search_enabled
+         FROM note_ai_settings
+        WHERE user_id = ?1 AND note_id IN (SELECT value FROM json_each(?2))`,
+    )
+    .bind(userId, JSON.stringify(noteIds))
+    .all<{
+      note_id: string
+      summary_enabled: number | null
+      auto_mode: string
+      auto_generate: number | null
+      ai_enabled: number
+      ai_search_enabled: number
+    }>()
+  for (const row of results) {
+    out.set(row.note_id, {
+      summaryEnabled: toNullableFlag(row.summary_enabled),
+      aiMode: row.auto_mode === 'enabled' || row.auto_mode === 'disabled' ? row.auto_mode : 'inherit',
+      autoGenerate: toNullableFlag(row.auto_generate),
+      aiEnabled: row.ai_enabled !== 0,
+      aiSearchEnabled: row.ai_search_enabled !== 0,
+    })
+  }
+  return out
+}
+
+function toNullableFlag(value: number | null): boolean | null {
+  if (value === 1) return true
+  if (value === 0) return false
+  return null
+}
+
+/** 与文件夹创建接口一致：`truncateText(icon, 8)`。 */
+const FOLDER_ICON_MAX_LENGTH = 8
+
+function buildBackupFolderEntries(
+  folderRows: readonly (FolderRow & { deleted_at: number | null })[],
+  folderPaths: ReadonlyMap<string, BackupFolderPath>,
+): MarkdownBackupFolderEntry[] {
+  const entries: MarkdownBackupFolderEntry[] = []
+  for (const folder of folderRows) {
+    if (folder.deleted_at !== null) continue
+    const info = folderPaths.get(folder.id)
+    if (!info?.names.length) continue
+    entries.push({
+      path: info.names,
+      icon: folder.icon ? truncateText(folder.icon, FOLDER_ICON_MAX_LENGTH) || null : null,
+      color: organizerColorOrNull(folder.color),
+      position: folder.position,
+    })
+  }
+  return entries.sort((a, b) => a.path.join('/').localeCompare(b.path.join('/')))
+}
+
+/** 文件夹级 AI 默认设置；全 NULL 的行与已删文件夹的行都不进清单。 */
+async function loadBackupFolderSettings(
+  db: D1Database,
+  userId: string,
+  folderPaths: ReadonlyMap<string, BackupFolderPath>,
+  activeFolderIds: ReadonlySet<string>,
+): Promise<MarkdownBackupFolderSettingsEntry[]> {
+  const { results } = await db
+    .prepare(
+      `SELECT folder_id, summary_enabled, auto_mode, auto_generate, ai_enabled, ai_search_enabled
+         FROM folder_note_settings WHERE user_id = ?1`,
+    )
+    .bind(userId)
+    .all<{
+      folder_id: string
+      summary_enabled: number | null
+      auto_mode: string | null
+      auto_generate: number | null
+      ai_enabled: number | null
+      ai_search_enabled: number | null
+    }>()
+  const entries: MarkdownBackupFolderSettingsEntry[] = []
+  for (const row of results) {
+    if (!activeFolderIds.has(row.folder_id)) continue
+    const info = folderPaths.get(row.folder_id)
+    if (!info?.names.length) continue
+    const settings: Omit<MarkdownBackupFolderSettingsEntry, 'path'> = {
+      summaryEnabled: toNullableFlag(row.summary_enabled),
+      aiMode: row.auto_mode === 'enabled' || row.auto_mode === 'disabled' ? row.auto_mode : null,
+      autoGenerate: toNullableFlag(row.auto_generate),
+      aiEnabled: toNullableFlag(row.ai_enabled),
+      aiSearchEnabled: toNullableFlag(row.ai_search_enabled),
+    }
+    if (
+      settings.summaryEnabled === null &&
+      settings.aiMode === null &&
+      settings.autoGenerate === null &&
+      settings.aiEnabled === null &&
+      settings.aiSearchEnabled === null
+    ) continue
+    entries.push({ path: info.names, ...settings })
+  }
+  return entries.sort((a, b) => a.path.join('/').localeCompare(b.path.join('/')))
+}
+
 async function staticFile(
   path: string,
   text: string,
@@ -1021,11 +1156,16 @@ function readme(
   stamp: string,
   notes: readonly MarkdownBackupNoteEntry[],
   attachments: number,
+  locale: AppLocale,
 ): string {
-  const active = notes.filter((note) => note.state === 'notes').length
-  const archived = notes.filter((note) => note.state === 'archived').length
-  const trash = notes.filter((note) => note.state === 'trash').length
-  return `Inkstone Markdown backup\n\nSnapshot (UTC): ${stamp}\nTotal notes: ${notes.length}\nActive: ${active}\nArchived: ${archived}\nTrash: ${trash}\nAttachments: ${attachments}\n\nnotes/ contains ordinary notes in their folder hierarchy.\narchived/ contains archived notes in their folder hierarchy.\ntrash/ contains trashed notes in their folder hierarchy.\nattachments/ contains referenced files in their original bytes; the checksum in each filename prevents collisions.\nmanifest.json records note state, timestamps, paths, and checksums.\n\nRestore this ZIP directly in Inkstone. For a backup larger than the browser upload limit, extract it and select the extracted folder instead.\nA backup is valid only when its COMPLETE file is present and matches manifest.json.\n`
+  return backupReadmeText(locale, {
+    stamp,
+    notes: notes.length,
+    active: notes.filter((note) => note.state === 'notes').length,
+    archived: notes.filter((note) => note.state === 'archived').length,
+    trash: notes.filter((note) => note.state === 'trash').length,
+    attachments,
+  })
 }
 
 function formatBytes(bytes: number): string {

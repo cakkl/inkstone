@@ -1,4 +1,5 @@
 import { LIMITS } from './constants'
+import { isOrganizerColor } from './organizer-colors'
 
 export const MARKDOWN_BACKUP_FORMAT = 'inkstone-markdown-backup'
 export const MARKDOWN_BACKUP_VERSION = 3 as const
@@ -7,6 +8,35 @@ export const BACKUP_MANIFEST_NAME = 'manifest.json'
 export const BACKUP_COMPLETE_NAME = 'COMPLETE'
 
 export type MarkdownBackupNoteState = 'notes' | 'archived' | 'trash'
+export type MarkdownBackupNoteAiMode = 'inherit' | 'enabled' | 'disabled'
+export type MarkdownBackupFolderAiMode = 'enabled' | 'disabled'
+
+/** 单篇笔记的 AI 设置，与 `note_ai_settings` 一一对应（`null` = 未设置）。 */
+export interface MarkdownBackupNoteAiSettings {
+  summaryEnabled: boolean | null
+  aiMode: MarkdownBackupNoteAiMode
+  autoGenerate: boolean | null
+  aiEnabled: boolean
+  aiSearchEnabled: boolean
+}
+
+/** 文件夹展示属性；以路径为身份（`folders.id` 不跨账号）。 */
+export interface MarkdownBackupFolderEntry {
+  path: string[]
+  icon: string | null
+  color: string | null
+  position: number
+}
+
+/** 文件夹级 AI 默认值（每列可空 = 本文件夹不指定）。 */
+export interface MarkdownBackupFolderSettingsEntry {
+  path: string[]
+  summaryEnabled: boolean | null
+  aiMode: MarkdownBackupFolderAiMode | null
+  autoGenerate: boolean | null
+  aiEnabled: boolean | null
+  aiSearchEnabled: boolean | null
+}
 
 export interface MarkdownBackupNoteEntry {
   id: string
@@ -21,6 +51,11 @@ export interface MarkdownBackupNoteEntry {
   createdAt: number
   updatedAt: number
   deletedAt: number | null
+  /** 以下字段均可选：旧备份没有它们，缺失时按「未提供」处理，不覆盖本地。 */
+  isPinned?: boolean
+  isStarred?: boolean
+  position?: number
+  aiSettings?: MarkdownBackupNoteAiSettings
 }
 
 export interface MarkdownBackupAttachmentEntry {
@@ -68,6 +103,10 @@ export interface MarkdownBackupManifest {
   summaries?: MarkdownBackupSummaryEntry[]
   /** 可选：旧备份没有该字段，按空数组处理。 */
   tags?: MarkdownBackupTagEntry[]
+  /** 可选：文件夹的图标 / 颜色 / 排序。 */
+  folders?: MarkdownBackupFolderEntry[]
+  /** 可选：文件夹级 AI 默认设置。 */
+  folderSettings?: MarkdownBackupFolderSettingsEntry[]
 }
 
 const HASH_RE = /^[0-9a-f]{64}$/
@@ -162,6 +201,18 @@ export function parseMarkdownBackupManifest(value: unknown): MarkdownBackupManif
     if (raw.deletedAt !== null && !isTimestamp(raw.deletedAt)) return null
     if (raw.state === 'trash' && raw.deletedAt === null) return null
     if (raw.state !== 'trash' && raw.deletedAt !== null) return null
+    if (raw.isPinned !== undefined && typeof raw.isPinned !== 'boolean') return null
+    if (raw.isStarred !== undefined && typeof raw.isStarred !== 'boolean') return null
+    if (raw.position !== undefined && (typeof raw.position !== 'number' || !Number.isFinite(raw.position))) {
+      return null
+    }
+    let aiSettings: MarkdownBackupNoteAiSettings | undefined
+    if (raw.aiSettings !== undefined) {
+      if (!isRecord(raw.aiSettings)) return null
+      const parsed = parseNoteAiSettings(raw.aiSettings)
+      if (!parsed) return null
+      aiSettings = parsed
+    }
 
     noteIds.add(raw.id)
     paths.add(raw.path.toLowerCase())
@@ -178,6 +229,10 @@ export function parseMarkdownBackupManifest(value: unknown): MarkdownBackupManif
       createdAt: raw.createdAt,
       updatedAt: raw.updatedAt,
       deletedAt: raw.deletedAt,
+      ...(raw.isPinned === undefined ? {} : { isPinned: raw.isPinned }),
+      ...(raw.isStarred === undefined ? {} : { isStarred: raw.isStarred }),
+      ...(raw.position === undefined ? {} : { position: raw.position }),
+      ...(aiSettings === undefined ? {} : { aiSettings }),
     })
   }
 
@@ -258,6 +313,60 @@ export function parseMarkdownBackupManifest(value: unknown): MarkdownBackupManif
     }
   }
 
+  const folders: MarkdownBackupFolderEntry[] = []
+  const folderKeys = new Set<string>()
+  if (value.folders !== undefined) {
+    if (!Array.isArray(value.folders) || value.folders.length > LIMITS.importArchiveEntriesMax) return null
+    for (const raw of value.folders) {
+      if (!isRecord(raw)) return null
+      const path = parseBackupFolderPath(raw.path)
+      if (!path) return null
+      const key = path.join('/').toLowerCase()
+      if (folderKeys.has(key)) return null
+      folderKeys.add(key)
+      if (raw.icon !== null && (typeof raw.icon !== 'string' || raw.icon.length > 8)) return null
+      if (raw.color !== null && !isOrganizerColor(raw.color)) return null
+      if (typeof raw.position !== 'number' || !Number.isFinite(raw.position)) return null
+      folders.push({
+        path,
+        icon: raw.icon,
+        color: raw.color,
+        position: raw.position,
+      })
+    }
+  }
+
+  const folderSettings: MarkdownBackupFolderSettingsEntry[] = []
+  const settingsKeys = new Set<string>()
+  if (value.folderSettings !== undefined) {
+    if (!Array.isArray(value.folderSettings) || value.folderSettings.length > LIMITS.importArchiveEntriesMax) {
+      return null
+    }
+    for (const raw of value.folderSettings) {
+      if (!isRecord(raw)) return null
+      const path = parseBackupFolderPath(raw.path)
+      if (!path) return null
+      const key = path.join('/').toLowerCase()
+      if (settingsKeys.has(key)) return null
+      settingsKeys.add(key)
+      if (
+        !isNullableBoolean(raw.summaryEnabled) ||
+        !isNullableBoolean(raw.autoGenerate) ||
+        !isNullableBoolean(raw.aiEnabled) ||
+        !isNullableBoolean(raw.aiSearchEnabled)
+      ) return null
+      if (raw.aiMode !== null && raw.aiMode !== 'enabled' && raw.aiMode !== 'disabled') return null
+      folderSettings.push({
+        path,
+        summaryEnabled: raw.summaryEnabled,
+        aiMode: raw.aiMode,
+        autoGenerate: raw.autoGenerate,
+        aiEnabled: raw.aiEnabled,
+        aiSearchEnabled: raw.aiSearchEnabled,
+      })
+    }
+  }
+
   return {
     format: MARKDOWN_BACKUP_FORMAT,
     version: value.version,
@@ -268,7 +377,36 @@ export function parseMarkdownBackupManifest(value: unknown): MarkdownBackupManif
     attachments,
     ...(value.summaries === undefined ? {} : { summaries }),
     ...(value.tags === undefined ? {} : { tags }),
+    ...(value.folders === undefined ? {} : { folders }),
+    ...(value.folderSettings === undefined ? {} : { folderSettings }),
   }
+}
+
+function parseNoteAiSettings(raw: Record<string, unknown>): MarkdownBackupNoteAiSettings | null {
+  if (!isNullableBoolean(raw.summaryEnabled) || !isNullableBoolean(raw.autoGenerate)) return null
+  if (raw.aiMode !== 'inherit' && raw.aiMode !== 'enabled' && raw.aiMode !== 'disabled') return null
+  if (typeof raw.aiEnabled !== 'boolean' || typeof raw.aiSearchEnabled !== 'boolean') return null
+  return {
+    summaryEnabled: raw.summaryEnabled,
+    aiMode: raw.aiMode,
+    autoGenerate: raw.autoGenerate,
+    aiEnabled: raw.aiEnabled,
+    aiSearchEnabled: raw.aiSearchEnabled,
+  }
+}
+
+function parseBackupFolderPath(value: unknown): string[] | null {
+  if (
+    !Array.isArray(value) ||
+    value.length === 0 ||
+    value.length > LIMITS.folderDepthMax ||
+    value.some((name) => !isBackupFolderName(name))
+  ) return null
+  return value as string[]
+}
+
+function isNullableBoolean(value: unknown): value is boolean | null {
+  return value === null || typeof value === 'boolean'
 }
 
 export function isSafeBackupPath(value: unknown): value is string {

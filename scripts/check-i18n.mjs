@@ -80,6 +80,7 @@ const englishOnlyPaths = [
 // 双语数据文件（按 AppLocale 取值）；不放 locales 字典，避免语言包进 Worker bundle。
 const bilingualContentFiles = new Set([
     path.resolve('src/shared/welcome-note-content.ts'),
+    path.resolve('src/shared/backup-readme.ts'),
 ]);
 for (const file of englishOnlyPaths.flatMap((target) => fs.existsSync(target) ? [...walk(target)] : [])) {
     if (file === path.join(localeRoot, 'zh-CN.ts') || bilingualContentFiles.has(file) || !isTextSource(file))
