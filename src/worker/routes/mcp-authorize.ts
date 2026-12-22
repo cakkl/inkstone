@@ -12,6 +12,7 @@ import type { AppBindings } from '../env'
 import { ApiError } from '../lib/errors'
 import { timingSafeEqual } from '../lib/encoding'
 import { FORM_BODY_LIMITS, readUrlEncodedFormWithinLimit } from '../lib/request'
+import { isAppLocale } from '../lib/user-locale'
 import {
   getMcpPreferences,
   grantedMcpScopes,
@@ -410,10 +411,6 @@ function authorizationLocale(c: Context<AppBindings>): AppLocale {
     }
   }
   return c.req.header('Accept-Language')?.toLowerCase().startsWith('en') ? 'en-US' : 'zh-CN'
-}
-
-function isAppLocale(value: unknown): value is AppLocale {
-  return value === 'zh-CN' || value === 'en-US'
 }
 
 function languageSwitchUrl(currentUrl: string, locale: AppLocale): string {

@@ -1,5 +1,6 @@
 import { truncateText } from '@shared/text-utils'
 import type {
+  AppLocale,
   BackupRun,
   BackupTarget,
   BackupTargetResult,
@@ -80,6 +81,8 @@ const TEST_TIMEOUT_MS = 60_000
 export interface RunOptions {
   trigger: 'manual' | 'cron'
   targetIds?: string[]
+  /** 备份内 README.txt 的语言；不传则由 `buildSnapshot` 查一次用户设置。 */
+  locale?: AppLocale
 }
 
 export async function runBackup(env: Env, userId: string, options: RunOptions): Promise<BackupRun> {
@@ -141,7 +144,7 @@ async function runBackupUnlocked(
 
   let snapshot: Snapshot
   try {
-    snapshot = await buildSnapshot(env, userId)
+    snapshot = await buildSnapshot(env, userId, options.locale)
   } catch (error) {
     const message = friendlyError(error)
     const results: BackupTargetResult[] = targets.map((target) => ({

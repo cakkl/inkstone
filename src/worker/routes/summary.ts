@@ -1,10 +1,11 @@
 import { Hono } from 'hono'
-import { LIMITS, mergeSettings } from '@shared/constants'
+import { LIMITS } from '@shared/constants'
 import { countSummaryCharacters } from '@shared/markdown-utils'
 import type { AiNoteSummaryResponse } from '@shared/types'
 import type { AppBindings } from '../env'
 import { ApiError } from '../lib/errors'
 import { JSON_BODY_LIMITS, readJson } from '../lib/request'
+import { parseUserLocale } from '../lib/user-locale'
 import { requireAuth } from '../middleware/auth'
 import {
   generateSummary,
@@ -40,14 +41,6 @@ async function loadNoteForSummary(db: D1Database, userId: string, noteId: string
     .first<NoteRow>()
   if (!row || row.user_id !== userId) throw ApiError.notFound()
   return row
-}
-
-function userLocale(settingsRaw: string): string {
-  try {
-    return mergeSettings(JSON.parse(settingsRaw)).appearance.language
-  } catch {
-    return 'zh-CN'
-  }
 }
 
 async function summaryResponse(
@@ -144,7 +137,7 @@ summaryRoutes.post('/:id/summary', async (c) => {
     provider,
     userId,
     note,
-    locale: userLocale(c.get('user').settingsRaw),
+    locale: parseUserLocale(c.get('user').settingsRaw),
     // 智能生成才需要确认：已有摘要时不直接覆盖，先给草稿。
     asDraft: Boolean(mode) && Boolean(existing),
     mode,
@@ -187,7 +180,7 @@ summaryRoutes.patch('/:id/summary', async (c) => {
     userId,
     note,
     text,
-    locale: userLocale(c.get('user').settingsRaw),
+    locale: parseUserLocale(c.get('user').settingsRaw),
   })
   return c.json(await summaryResponse(c.env.DB, userId, note, await loadSummary(c.env.DB, userId, note.id), c.get('user').settingsRaw))
 })
@@ -248,7 +241,7 @@ summaryRoutes.post('/:id/summary/versions/:versionId/restore', async (c) => {
     noteId: note.id,
     versionId: c.req.param('versionId'),
     currentSourceHash: await summarySourceHash(note.title, note.content),
-    language: userLocale(c.get('user').settingsRaw),
+    language: parseUserLocale(c.get('user').settingsRaw),
   })
   if (!result.ok) throw ApiError.notFound('Version not found')
   return c.json(await summaryResponse(c.env.DB, userId, note, await loadSummary(c.env.DB, userId, note.id), c.get('user').settingsRaw))

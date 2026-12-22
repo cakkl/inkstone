@@ -18,11 +18,12 @@ import {
   MARKDOWN_BACKUP_FORMAT,
   MARKDOWN_BACKUP_VERSION,
 } from '@shared/backup-format'
+import { backupReadmeText } from '@shared/backup-readme'
 import { APP_VERSION, LIMITS } from '@shared/constants'
 import { extractAttachmentIds } from '@shared/markdown-utils'
 import { organizerColorOrNull } from '@shared/organizer-colors'
 import { truncateText } from '@shared/text-utils'
-import type { ExportBundle, ExportPlan, ExportPlanEntry } from '@shared/types'
+import type { AppLocale, ExportBundle, ExportPlan, ExportPlanEntry } from '@shared/types'
 import { estimateZipSizeFromSizes } from '@shared/zip'
 import {
   hasAttachmentStorage,
@@ -35,6 +36,7 @@ import type { Env } from '../env'
 import { sha256Hex } from '../lib/encoding'
 import { ApiError } from '../lib/errors'
 import { safeAttachmentMime } from '../lib/image'
+import { isAppLocale, loadUserLocale } from '../lib/user-locale'
 
 export type BackupFileKind = 'note' | 'attachment' | 'readme' | 'manifest' | 'complete'
 
@@ -90,7 +92,9 @@ const ATTACHMENT_LOOKUP_BATCH = 200
 const ATTACHMENT_REFERENCE_RE =
   /(?:https?:\/\/[^/\s<>"']+)?\/api\/files\/([0-9a-hjkmnp-tv-z]{26})(?=$|[\s>)\]"'?#])/g
 
-export async function buildSnapshot(env: Env, userId: string): Promise<Snapshot> {
+/** `locale` 决定 `README.txt` 的语言；未传（或非法）时查一次 `users.settings` 回落。 */
+export async function buildSnapshot(env: Env, userId: string, locale?: AppLocale): Promise<Snapshot> {
+  const readmeLocale: AppLocale = isAppLocale(locale) ? locale : await loadUserLocale(env.DB, userId)
   const folderResult = await env.DB.prepare(
     `SELECT f.id, f.parent_id, f.name, f.icon, f.color, f.position, f.created_at, f.updated_at, f.deleted_at
        FROM folders f WHERE f.user_id = ?1 ORDER BY f.position ASC, f.id ASC`,
@@ -239,7 +243,7 @@ export async function buildSnapshot(env: Env, userId: string): Promise<Snapshot>
 
   const readmeFile = await staticFile(
     'README.txt',
-    readme(stamp, noteEntries, attachmentEntries.length),
+    readme(stamp, noteEntries, attachmentEntries.length, readmeLocale),
     'text/plain; charset=utf-8',
     'readme',
   )
@@ -1152,11 +1156,16 @@ function readme(
   stamp: string,
   notes: readonly MarkdownBackupNoteEntry[],
   attachments: number,
+  locale: AppLocale,
 ): string {
-  const active = notes.filter((note) => note.state === 'notes').length
-  const archived = notes.filter((note) => note.state === 'archived').length
-  const trash = notes.filter((note) => note.state === 'trash').length
-  return `Inkstone Markdown backup\n\nSnapshot (UTC): ${stamp}\nTotal notes: ${notes.length}\nActive: ${active}\nArchived: ${archived}\nTrash: ${trash}\nAttachments: ${attachments}\n\nnotes/ contains ordinary notes in their folder hierarchy.\narchived/ contains archived notes in their folder hierarchy.\ntrash/ contains trashed notes in their folder hierarchy.\nattachments/ contains referenced files in their original bytes; the checksum in each filename prevents collisions.\nmanifest.json records note state, timestamps, paths, and checksums.\n\nRestore this ZIP directly in Inkstone. For a backup larger than the browser upload limit, extract it and select the extracted folder instead.\nA backup is valid only when its COMPLETE file is present and matches manifest.json.\n`
+  return backupReadmeText(locale, {
+    stamp,
+    notes: notes.length,
+    active: notes.filter((note) => note.state === 'notes').length,
+    archived: notes.filter((note) => note.state === 'archived').length,
+    trash: notes.filter((note) => note.state === 'trash').length,
+    attachments,
+  })
 }
 
 function formatBytes(bytes: number): string {

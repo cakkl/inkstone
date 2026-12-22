@@ -16,6 +16,7 @@ import { ApiError } from '../lib/errors'
 import { isValidId, newId } from '../lib/id'
 import { JSON_BODY_LIMITS, readJson, readOptionalJson } from '../lib/request'
 import { consumeAttemptBudget, ThrottleError } from '../lib/throttle'
+import { parseUserLocale } from '../lib/user-locale'
 import { requireAuth } from '../middleware/auth'
 
 export const backupRoutes = new Hono<AppBindings>()
@@ -196,7 +197,11 @@ backupRoutes.post('/run', async (c) => {
   if ((targetIds?.length ?? 0) > LIMITS.backupTargetsMax) {
     throw ApiError.badRequest(`Select at most ${LIMITS.backupTargetsMax} backup targets`)
   }
-  const run = await runBackup(c.env, userId, { trigger: 'manual', targetIds })
+  const run = await runBackup(c.env, userId, {
+    trigger: 'manual',
+    targetIds,
+    locale: parseUserLocale(c.get('user')?.settingsRaw),
+  })
   return c.json(run)
 })
 

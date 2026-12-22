@@ -82,7 +82,10 @@ export async function runScheduledBackups(env: Env): Promise<void> {
           now,
         )) return
 
-        const run = await runBackup(env, user.id, { trigger: 'cron' })
+        const run = await runBackup(env, user.id, {
+          trigger: 'cron',
+          locale: settings.appearance.language,
+        })
         console.log(
           '[inkstone] Scheduled backup:',
           user.id,

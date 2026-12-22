@@ -54,6 +54,7 @@ import { ApiError } from '../lib/errors'
 import { isValidId, newId } from '../lib/id'
 import { acquireLease } from '../lib/lease'
 import { broadcastCursor, scheduleFtsDrain } from '../lib/notify'
+import { parseUserLocale } from '../lib/user-locale'
 import { assertContentSize, FORM_BODY_LIMITS, readFormDataWithinLimit } from '../lib/request'
 import { readZip, type UnzippedEntry } from '@shared/zip'
 import {
@@ -132,7 +133,7 @@ transferRoutes.get('/export', async (c) => {
       })
     }
 
-    const snapshot = await buildSnapshot(c.env, userId)
+    const snapshot = await buildSnapshot(c.env, userId, parseUserLocale(c.get('user')?.settingsRaw))
     // Free 计划单次请求只有 10 ms CPU；超限继续打包会被 exceededCpu 杀掉，
     // 用户只看到一个 503。提前拒绝才能给出可操作的原因。
     const overflow = snapshotExportOverflow(snapshot)
@@ -166,7 +167,7 @@ transferRoutes.get('/export', async (c) => {
 /** 浏览器组包用的清单：只构建快照、返回条目元数据，不产 ZIP，因此没有 CRC32 成本。 */
 transferRoutes.get('/export/plan', async (c) => {
   const userId = c.get('userId')
-  const snapshot = await buildSnapshot(c.env, userId)
+  const snapshot = await buildSnapshot(c.env, userId, parseUserLocale(c.get('user')?.settingsRaw))
   const plan = await buildExportPlan(snapshot)
   return c.json(plan, 200, { 'Cache-Control': 'private, no-store' })
 })
