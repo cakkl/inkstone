@@ -25,6 +25,15 @@ function harness(notes: number): Env {
     updated_at INTEGER NOT NULL, summary_evolved INTEGER NOT NULL DEFAULT 0,
     refine_count INTEGER NOT NULL DEFAULT 0, last_fresh_at INTEGER
   )`)
+  sqlite.exec(`CREATE TABLE IF NOT EXISTS note_ai_settings (
+    note_id TEXT PRIMARY KEY, user_id TEXT NOT NULL, auto_mode TEXT NOT NULL DEFAULT 'inherit',
+    updated_at INTEGER NOT NULL, summary_enabled INTEGER, auto_generate INTEGER,
+    ai_enabled INTEGER NOT NULL DEFAULT 1, ai_search_enabled INTEGER NOT NULL DEFAULT 1
+  )`)
+  sqlite.exec(`CREATE TABLE IF NOT EXISTS folder_note_settings (
+    folder_id TEXT PRIMARY KEY, user_id TEXT NOT NULL, summary_enabled INTEGER, auto_mode TEXT,
+    auto_generate INTEGER, ai_enabled INTEGER, ai_search_enabled INTEGER, updated_at INTEGER NOT NULL
+  )`)
   const insert = sqlite.prepare(
     `INSERT INTO notes (id, user_id, title, title_key, content, excerpt, rev, word_count, char_count,
                         is_pinned, is_starred, is_archived, position, content_hash, created_at, updated_at)
